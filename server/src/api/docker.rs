@@ -48,9 +48,16 @@ pub async fn list(state: web::Data<AppState>, user: AuthUser, q: web::Query<Dock
                 .load(c)?;
             // The containers a queued or running container task is about: its own packages, not every container of the host
             // (one task at a time runs per host, but only the containers in it are being updated).
-            let open: Vec<(Uuid, Uuid, String, Value)> = tasks::table.filter(tasks::kind.eq("docker")).filter(tasks::status.eq_any(OPEN)).select((tasks::host_id, tasks::id, tasks::status, tasks::packages)).load(c)?;
+            let open: Vec<(Uuid, Uuid, String, String, Value, Option<Value>)> = tasks::table.filter(tasks::kind.eq_any(["docker", "docker_shell"])).filter(tasks::status.eq_any(OPEN)).select((tasks::host_id, tasks::id, tasks::kind, tasks::status, tasks::packages, tasks::exec)).load(c)?;
             let mut busy: HashMap<(Uuid, String), (Uuid, String)> = HashMap::new();
-            for (h, id, st, pk) in open {
+            for (h, id, kind, st, pk, exec) in open {
+                if kind == "docker_shell" {
+                    // a migration console run is about the one container it names (`docker:<name>`)
+                    if let Some(name) = exec.as_ref().and_then(|e| e.get("container")).and_then(|n| n.as_str()) {
+                        busy.insert((h, name.to_string()), (id, st.clone()));
+                    }
+                    continue;
+                }
                 for name in pk.as_array().into_iter().flatten().filter_map(|p| p.get("name").and_then(|n| n.as_str())) {
                     busy.insert((h, name.to_string()), (id, st.clone()));
                 }

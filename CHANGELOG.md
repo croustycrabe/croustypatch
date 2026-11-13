@@ -3,6 +3,28 @@
 All notable changes to CroustyPatch. Versions follow the server, agent and desktop app, which are released together.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.10.1]
+
+### Fixed
+- **Docker migration console broke databases it should not have touched.** A patch update of a PostgreSQL image on
+  the same major version (Supabase 17.6 to 17.11) moved the data directory aside and restored a near-empty dump into
+  a fresh cluster, leaving the stack without its roles and databases. The templates now read the major version from
+  the tag: on the same major only the image changes, after a backup.
+- **PostgreSQL 18 and later.** Those images refuse a data mount on `/var/lib/postgresql/data`, so the container restarted
+  in a loop after a 16 to 18 migration (Immich). The compose edit now moves the mount to `/var/lib/postgresql`, and
+  refuses (restoring the file) if it cannot find exactly one data mount.
+- A failed migration no longer leaves the database stopped: when a step fails after the first change, agents 0.10.1
+  roll back by themselves (old data directory and compose file back, old image started) and say so.
+- The wait step stops early, with the container's logs, when the container keeps restarting, instead of waiting two
+  minutes and reporting only "restarting".
+- A container with a migration console run in progress now shows as *updating* on the Docker page.
+
+### Changed
+- Supabase's database image across major versions is only offered the read-only look and an explanation (restoring a
+  dump into a new cluster is not an upgrade path its image supports).
+- The migration console shows advice for the container (same major, PostgreSQL 18 mount, Supabase) and whether the
+  agent will roll back by itself.
+
 ## [0.10.0]
 
 ### Added

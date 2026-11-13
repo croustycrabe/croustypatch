@@ -31,8 +31,11 @@ pub struct Template {
     pub title: String,
     pub description: String,
     pub steps: Vec<ShellStep>,
-    /// What puts things back when the migration went wrong (also editable, run the same way).
+    /// What puts things back when the migration went wrong (also editable, run the same way). Agents that can run it
+    /// by themselves do so when a step fails at or after `rollback_from`.
     pub rollback: Vec<ShellStep>,
+    /// Index of the first step that changes anything: a failure before it needs no rollback.
+    pub rollback_from: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -91,6 +94,74 @@ pub fn with_tag(image: &str, tag: &str) -> String {
     }
 }
 
+/// The tag of an image reference (`postgres:17-alpine` gives `17-alpine`); a registry port is not a tag.
+pub fn tag_of(image: &str) -> Option<&str> {
+    let base = image.split('@').next().unwrap_or(image);
+    match base.rfind(':') {
+        Some(i) if base.rfind('/').is_none_or(|s| i > s) => Some(&base[i + 1..]),
+        _ => None,
+    }
+}
+
+/// The PostgreSQL major version a tag stands for: `pg16` anywhere in it (TimescaleDB's `2.17.0-pg16`), else the number
+/// it starts with (`17-alpine`, `17.6.1.136`, `16-vectorchord1.1.1`). None: `latest` and the like.
+pub fn pg_major(tag: &str) -> Option<u32> {
+    let t = tag.to_ascii_lowercase();
+    if let Some(i) = t.find("pg") {
+        let d: String = t[i + 2..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(n) = d.parse() {
+            return Some(n);
+        }
+    }
+    let d: String = t.trim_start_matches('v').chars().take_while(|c| c.is_ascii_digit()).collect();
+    d.parse().ok().filter(|n: &u32| *n < 100)
+}
+
+/// Supabase's database image: its own roles, extensions and init scripts, so a dump restored into a fresh cluster is
+/// not an upgrade path it supports.
+pub fn is_supabase(image: &str) -> bool {
+    image.to_ascii_lowercase().split(':').next().unwrap_or("").rsplit('/').collect::<Vec<_>>().windows(2).any(|w| w[0] == "postgres" && w[1] == "supabase")
+}
+
+/// How a PostgreSQL move relates to the data directory: the same major keeps it as it is; 18 and later images keep
+/// their data in `/var/lib/postgresql/<major>/…`, so the mount moves up one level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgMove {
+    /// Same major version: only the image changes.
+    SameMajor,
+    /// Another major (or unknown): dump, new data directory, restore.
+    Migrate { relocate: bool },
+}
+
+pub fn pg_move(ctx: &Ctx) -> PgMove {
+    let from = tag_of(&ctx.image).and_then(pg_major);
+    let to = pg_major(&ctx.to_tag);
+    match (from, to) {
+        (Some(a), Some(b)) if a == b => PgMove::SameMajor,
+        (a, Some(b)) => PgMove::Migrate { relocate: b >= 18 && a.is_none_or(|a| a < 18) },
+        (_, None) => PgMove::Migrate { relocate: false },
+    }
+}
+
+/// What a person should know before using the templates of this container.
+pub fn advice(ctx: &Ctx) -> Vec<String> {
+    let mut out = vec![];
+    if family(&ctx.image) != Family::Postgres {
+        return out;
+    }
+    match pg_move(ctx) {
+        PgMove::SameMajor => out.push(format!("Same PostgreSQL major version ({}): the data directory stays as it is, only the image changes, after a backup.", tag_of(&ctx.image).and_then(pg_major).unwrap_or_default())),
+        PgMove::Migrate { relocate } => {
+            if is_supabase(&ctx.image) {
+                out.push("Supabase's database image ships its own roles, extensions and init scripts: a dump restored into a new cluster is not a supported upgrade. Follow Supabase's upgrade guide (pg_upgrade); only a read-only look is offered here.".into());
+            } else if relocate {
+                out.push("PostgreSQL 18 and later images keep their data in /var/lib/postgresql/<major>/…: the data mount is changed from /var/lib/postgresql/data to /var/lib/postgresql in the compose file. If the compose file is not one this agent can read, change the mount by hand before part 2.".into());
+            }
+        }
+    }
+    out
+}
+
 /// Inside single quotes for a shell.
 fn sq(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
@@ -125,6 +196,14 @@ fn compose_cmd(ctx: &Ctx, tail: &str) -> Option<String> {
     Some(format!("{s} {tail}"))
 }
 
+/// Waits until `probe` succeeds, and gives up early with the container's logs when it keeps restarting or has exited
+/// (a new image that cannot open its data directory), instead of waiting two minutes for nothing.
+fn wait_ready(c: &str, probe: &str) -> String {
+    format!(
+        "R=0; for i in $(seq 1 60); do S=$(docker inspect -f '{{{{.State.Status}}}}' {c} 2>/dev/null); case \"$S\" in restarting) R=$((R+1));; exited|dead) R=99;; *) R=0;; esac; if [ \"$R\" -ge 4 ]; then echo \"{c} is $S, not starting: its last logs:\"; docker logs --tail 30 {c} 2>&1; exit 1; fi; {probe} >/dev/null 2>&1 && {{ echo \"{c} answers\"; exit 0; }}; sleep 2; done; echo \"{c} did not answer in two minutes\"; docker logs --tail 30 {c} 2>&1; exit 1"
+    )
+}
+
 /// What differs between the families of databases.
 struct Spec {
     name: &'static str,
@@ -147,7 +226,7 @@ fn spec(ctx: &Ctx, family: Family) -> Option<Spec> {
             dump: format!("docker exec {c} sh -c 'pg_dumpall -U \"${{POSTGRES_USER:-postgres}}\"' > \"$DUMP\" && test -s \"$DUMP\" && ls -lh \"$DUMP\""),
             extension: "sql",
             data: &["/var/lib/postgresql/data", "/var/lib/postgresql"],
-            ready: format!("for i in $(seq 1 60); do docker exec {c} pg_isready -q && break; sleep 2; done; docker exec {c} pg_isready"),
+            ready: wait_ready(c, &format!("docker exec {c} pg_isready -q")),
             restore: Some(format!("docker exec -i {c} sh -c 'psql -U \"${{POSTGRES_USER:-postgres}}\" -d postgres -q' < \"$DUMP\"")),
             check: format!("docker exec {c} sh -c 'psql -U \"${{POSTGRES_USER:-postgres}}\" -d postgres -c \"\\l\"'"),
         },
@@ -158,7 +237,7 @@ fn spec(ctx: &Ctx, family: Family) -> Option<Spec> {
                 dump: format!("docker exec {c} sh -c 'D=$(command -v mariadb-dump || command -v mysqldump); \"$D\" --all-databases --single-transaction --routines --events {pw}' > \"$DUMP\" && test -s \"$DUMP\" && ls -lh \"$DUMP\""),
                 extension: "sql",
                 data: &["/var/lib/mysql"],
-                ready: format!("for i in $(seq 1 60); do docker exec {c} sh -c 'M=$(command -v mariadb-admin || command -v mysqladmin); \"$M\" ping {pw} --silent' && break; sleep 2; done"),
+                ready: wait_ready(c, &format!("docker exec {c} sh -c 'M=$(command -v mariadb-admin || command -v mysqladmin); \"$M\" ping {pw} --silent'")),
                 restore: Some(format!("docker exec -i {c} sh -c 'M=$(command -v mariadb || command -v mysql); \"$M\" {pw}' < \"$DUMP\"")),
                 check: format!("docker exec {c} sh -c 'M=$(command -v mariadb || command -v mysql); \"$M\" {pw} -e \"SHOW DATABASES\"'"),
             }
@@ -170,7 +249,7 @@ fn spec(ctx: &Ctx, family: Family) -> Option<Spec> {
                 dump: format!("docker exec {c} sh -c 'mongodump --archive --gzip {auth}' > \"$DUMP\" && test -s \"$DUMP\" && ls -lh \"$DUMP\""),
                 extension: "archive.gz",
                 data: &["/data/db"],
-                ready: format!("for i in $(seq 1 60); do docker exec {c} mongosh --quiet --eval 'db.runCommand({{ping:1}}).ok' | grep -q 1 && break; sleep 2; done"),
+                ready: wait_ready(c, &format!("docker exec {c} mongosh --quiet --eval 'db.runCommand({{ping:1}}).ok' | grep -q 1")),
                 restore: Some(format!("docker exec -i {c} sh -c 'mongorestore --archive --gzip {auth}' < \"$DUMP\"")),
                 check: format!("docker exec {c} mongosh --quiet --eval 'db.adminCommand({{listDatabases:1}}).databases.map(d => d.name)'"),
             }
@@ -180,7 +259,7 @@ fn spec(ctx: &Ctx, family: Family) -> Option<Spec> {
             dump: format!("docker exec {c} sh -c 'c=$(command -v valkey-cli || command -v redis-cli); \"$c\" SAVE' && docker cp {c}:/data/dump.rdb \"$DUMP\" && ls -lh \"$DUMP\""),
             extension: "rdb",
             data: &[],
-            ready: format!("for i in $(seq 1 30); do docker exec {c} sh -c 'c=$(command -v valkey-cli || command -v redis-cli); \"$c\" PING' | grep -q PONG && break; sleep 2; done"),
+            ready: wait_ready(c, &format!("docker exec {c} sh -c 'c=$(command -v valkey-cli || command -v redis-cli); \"$c\" PING' | grep -q PONG")),
             restore: None,
             check: format!("docker exec {c} sh -c 'c=$(command -v valkey-cli || command -v redis-cli); \"$c\" DBSIZE'"),
         },
@@ -203,15 +282,26 @@ fn find_src(ctx: &Ctx, dests: &[&str]) -> String {
     )
 }
 
-fn retag_step(ctx: &Ctx, new_image: &str) -> Option<ShellStep> {
+/// The compose file gets the new image. With `relocate` (PostgreSQL 18 and later) the data mount also moves from
+/// `/var/lib/postgresql/data` to `/var/lib/postgresql`, in both the short (`src:dest`) and long (`target:`) syntax,
+/// and the step fails when the file had no such mount to move: the new image would refuse to start on it.
+fn retag_step(ctx: &Ctx, new_image: &str, relocate: bool) -> Option<ShellStep> {
     if ctx.compose_files.is_empty() {
         return None;
     }
     let files = ctx.compose_files.iter().map(|f| sq(f)).collect::<Vec<_>>().join(" ");
+    let (title, mount) = if relocate {
+        (
+            "Change the image and the data mount in the compose file (a copy is kept next to it)",
+            " && N=$(grep -cE ':/var/lib/postgresql/data([\"[:space:]]|$)|target: *[\"]?/var/lib/postgresql/data' \"$F\"); [ \"$N\" = 1 ] || { echo \"$F: expected exactly one data mount on /var/lib/postgresql/data, found $N: restoring the file, change it by hand\"; cp -p \"$F.pre-upgrade\" \"$F\"; exit 1; } && sed -i -E 's#:/var/lib/postgresql/data([\"[:space:]]|$)#:/var/lib/postgresql\\1#; s#(target: *[\"]?)/var/lib/postgresql/data#\\1/var/lib/postgresql#' \"$F\" && echo \"$F: data mount is now /var/lib/postgresql (PostgreSQL 18+ keeps its data in a subdirectory of it)\"",
+        )
+    } else {
+        ("Change the image in the compose file (a copy is kept next to it)", "")
+    };
     Some(step(
-        "Change the image in the compose file (a copy is kept next to it)",
+        title,
         format!(
-            "DONE=0; for F in {files}; do if grep -qF {old} \"$F\"; then cp -p \"$F\" \"$F.pre-upgrade\" && sed -i 's|{pat}|{rep}|' \"$F\" && echo \"$F: {old_plain} -> {new}\" && DONE=1; fi; done; [ \"$DONE\" = 1 ] || {{ echo \"{old_plain} is not written in the compose file(s) (a variable?): change the image by hand, then run the next steps\"; exit 1; }}",
+            "DONE=0; for F in {files}; do if grep -qF {old} \"$F\"; then cp -p \"$F\" \"$F.pre-upgrade\" && sed -i 's|{pat}|{rep}|' \"$F\" && echo \"$F: {old_plain} -> {new}\"{mount} && DONE=1; fi; done; [ \"$DONE\" = 1 ] || {{ echo \"{old_plain} is not written in the compose file(s) (a variable?): change the image by hand, then run the next steps\"; exit 1; }}",
             old = sq(&ctx.image),
             old_plain = ctx.image,
             pat = sed_pattern(&ctx.image),
@@ -226,6 +316,13 @@ fn retag_step(ctx: &Ctx, new_image: &str) -> Option<ShellStep> {
 /// template comes in two parts around them.
 fn database(ctx: &Ctx, family: Family) -> Vec<Template> {
     let Some(sp) = spec(ctx, family) else { return vec![] };
+    // PostgreSQL: the same major keeps its data directory, 18 and later moves the mount; Supabase's image has no dump path
+    let pg = if family == Family::Postgres { Some(pg_move(ctx)) } else { None };
+    if family == Family::Postgres && is_supabase(&ctx.image) && pg != Some(PgMove::SameMajor) {
+        return vec![];
+    }
+    let same_major = pg == Some(PgMove::SameMajor);
+    let relocate = matches!(pg, Some(PgMove::Migrate { relocate: true }));
     let new_image = with_tag(&ctx.image, &ctx.to_tag);
     let c = &ctx.container;
     let dump = dump_path(ctx, sp.extension);
@@ -234,7 +331,9 @@ fn database(ctx: &Ctx, family: Family) -> Vec<Template> {
         step("Check the container and the free space", format!("docker inspect -f '{{{{.Name}}}} {{{{.State.Status}}}} {{{{.Config.Image}}}}' {c}; mkdir -p {BACKUP_DIR}; df -h {BACKUP_DIR}")),
         step(&format!("Back up the data ({}) to a file", sp.name), format!("mkdir -p {BACKUP_DIR} && {env}{}", sp.dump)),
     ];
-    let moves = !sp.data.is_empty();
+    let moves = !sp.data.is_empty() && !same_major;
+    // the first step that changes something: a failure before it leaves everything as it was
+    let mut rollback_from = before.len();
     if moves {
         before.push(step("Stop the container", format!("docker stop {c}")));
         before.push(step(
@@ -243,19 +342,20 @@ fn database(ctx: &Ctx, family: Family) -> Vec<Template> {
         ));
     }
     let mut change = vec![];
-    if let Some(r) = retag_step(ctx, &new_image) {
+    if let Some(r) = retag_step(ctx, &new_image, relocate) {
         change.push(r);
     }
     if let Some(up) = compose_cmd(ctx, &format!("up -d --no-deps {}", ctx.service.as_deref().map(sq).unwrap_or_else(|| sq(c)))) {
         change.push(step(&format!("Start it on {new_image}"), up));
     }
-    let mut after = vec![step("Wait until it answers", sp.ready.clone())];
-    if let Some(restore) = &sp.restore {
+    let mut after = vec![step("Wait until it answers (gives up early if it keeps restarting)", sp.ready.clone())];
+    if let (Some(restore), false) = (&sp.restore, same_major) {
         after.push(step("Restore the backup", format!("{env}{restore}")));
     }
     after.push(step("Check the result", sp.check.clone()));
 
-    let mut rollback = vec![step("Stop the container", format!("docker stop {c}"))];
+    // puts things back: the failed data directory is kept aside, the old one and the old compose file return
+    let mut rollback = vec![step("Stop the container", format!("docker stop {c} 2>/dev/null; true"))];
     if moves {
         rollback.push(step(
             "Put the old data directory back",
@@ -272,17 +372,25 @@ fn database(ctx: &Ctx, family: Family) -> Vec<Template> {
         rollback.push(step("Start it on the old image", format!("echo 'Put {} back in the tool that manages this stack and start it from there'", ctx.image)));
     }
 
-    let what = format!("{} {} → {}: the new image cannot open the old data directory, so the data is dumped, the old directory is moved aside and the dump is restored into a new one.", sp.name, ctx.image, new_image);
-    let what = if family == Family::Postgres { format!("{what} Restoring prints \"role postgres already exists\" for the account the new cluster already has: that is normal.") } else { what };
+    let what = if same_major {
+        format!("{} {} → {}: same major version, so the data directory is kept. A backup is taken first, then only the image changes.", sp.name, ctx.image, new_image)
+    } else {
+        let w = format!("{} {} → {}: the new image cannot open the old data directory, so the data is dumped, the old directory is moved aside and the dump is restored into a new one.", sp.name, ctx.image, new_image);
+        if family == Family::Postgres { format!("{w} Restoring prints \"role postgres already exists\" for the account the new cluster already has: that is normal.") } else { w }
+    };
+    if same_major {
+        rollback_from = before.len();
+    }
     if change.is_empty() {
         // no compose file to drive: the person changes the image and starts the container between the two parts
         vec![
-            Template { id: "db-migrate-1".into(), title: "Part 1: back up and move the old data aside".into(), description: format!("{what} This stack has no compose file the agent can read: after part 1, change the image to {new_image} in the tool that manages it and start it, then run part 2."), steps: before, rollback: rollback.clone() },
-            Template { id: "db-migrate-2".into(), title: "Part 2: restore and check (after the new image is running)".into(), description: "Run once the container is running on the new image.".into(), steps: after, rollback },
+            Template { id: "db-migrate-1".into(), title: "Part 1: back up and move the old data aside".into(), description: format!("{what} This stack has no compose file the agent can read: after part 1, change the image to {new_image} in the tool that manages it and start it, then run part 2."), steps: before, rollback: rollback.clone(), rollback_from },
+            Template { id: "db-migrate-2".into(), title: "Part 2: restore and check (after the new image is running)".into(), description: "Run once the container is running on the new image.".into(), steps: after, rollback, rollback_from: usize::MAX },
         ]
     } else {
         let steps: Vec<ShellStep> = before.into_iter().chain(change).chain(after).collect();
-        vec![Template { id: "db-migrate".into(), title: format!("Migrate {} to {}", sp.name, ctx.to_tag), description: what, steps, rollback }]
+        let (id, title) = if same_major { ("db-update", format!("Update {} to {} (same major version)", sp.name, ctx.to_tag)) } else { ("db-migrate", format!("Migrate {} to {}", sp.name, ctx.to_tag)) };
+        vec![Template { id: id.into(), title, description: what, steps, rollback, rollback_from }]
     }
 }
 
@@ -296,7 +404,7 @@ fn plain(ctx: &Ctx) -> Template {
             "mkdir -p {BACKUP_DIR} && docker inspect -f '{{{{range .Mounts}}}}{{{{.Source}}}}{{{{\"\\n\"}}}}{{{{end}}}}' {c} | sort -u | while read -r S; do [ -n \"$S\" ] && [ -e \"$S\" ] && tar -czf \"{BACKUP_DIR}/{c}-$(basename \"$S\").tgz\" -C \"$(dirname \"$S\")\" \"$(basename \"$S\")\" && echo \"saved $S\"; done; ls -lh {BACKUP_DIR} | tail -5"
         ),
     )];
-    if let Some(r) = retag_step(ctx, &new_image) {
+    if let Some(r) = retag_step(ctx, &new_image, false) {
         steps.push(r);
     }
     if let Some(up) = compose_cmd(ctx, &format!("up -d --no-deps {}", ctx.service.as_deref().map(sq).unwrap_or_else(|| sq(c)))) {
@@ -313,7 +421,8 @@ fn plain(ctx: &Ctx) -> Template {
             rollback.push(step("Start it on the old image", up));
         }
     }
-    Template { id: "generic".into(), title: format!("Back up and move to {}", ctx.to_tag), description: format!("{} → {new_image}: a backup of its data directories, the new image, a look at the logs.", ctx.image), steps, rollback }
+    // the backup changes nothing: the compose file is the first change
+    Template { id: "generic".into(), title: format!("Back up and move to {}", ctx.to_tag), description: format!("{} → {new_image}: a backup of its data directories, the new image, a look at the logs.", ctx.image), steps, rollback, rollback_from: 1 }
 }
 
 /// Read-only lines to look at the container before deciding anything.
@@ -328,12 +437,17 @@ fn inspect(ctx: &Ctx) -> Template {
     if let Some(cfg) = compose_cmd(ctx, "config --quiet && echo 'compose file is valid'") {
         steps.push(step("The compose file is valid", cfg));
     }
-    Template { id: "inspect".into(), title: "Look first (read-only)".into(), description: "Nothing is changed: state, mounts, logs and free space.".into(), steps, rollback: vec![] }
+    Template { id: "inspect".into(), title: "Look first (read-only)".into(), description: "Nothing is changed: state, mounts, logs and free space.".into(), steps, rollback: vec![], rollback_from: 0 }
 }
 
 /// The templates for one container, the most specific first.
 pub fn templates(ctx: &Ctx) -> Vec<Template> {
-    let mut out = database(ctx, family(&ctx.image));
+    let fam = family(&ctx.image);
+    // Supabase's database across majors has no supported path here, and neither does a plain tag change on its data
+    if fam == Family::Postgres && is_supabase(&ctx.image) && pg_move(ctx) != PgMove::SameMajor {
+        return vec![inspect(ctx)];
+    }
+    let mut out = database(ctx, fam);
     out.push(plain(ctx));
     out.push(inspect(ctx));
     out

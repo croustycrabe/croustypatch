@@ -27,7 +27,7 @@ on its own if it is not.
 ## Roadmap
 
 Next: a native UI for the app center, more Linux distributions (the Red Hat family with `dnf`, Fedora and others),
-ARM64 builds alongside amd64, and bringing FreeBSD back.
+ARM64 builds alongside amd64, single sign-on with OIDC, and bringing FreeBSD back.
 
 ## Quickstart
 

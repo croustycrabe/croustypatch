@@ -95,10 +95,15 @@ pub async fn migration(state: web::Data<AppState>, user: AuthUser, q: web::Query
             let mut out = json!({
                 "container": name, "image": l.image, "suggested": l.suggested, "to": l.to, "family": docker_migration::family(&l.image),
                 "can_run": can_run, "docker_module": docker_on(&l.modules), "agent_ready": crate::modules::has_capability(&l.facts, capability::DOCKER_SHELL),
-                "ai": { "available": ai }, "templates": [],
+                "ai": { "available": ai }, "templates": [], "advice": [],
+                // whether the agent puts things back by itself when a step fails after the first change
+                "auto_rollback": crate::modules::has_capability(&l.facts, capability::DOCKER_SHELL_ROLLBACK),
             });
             match &l.ctx {
-                Ok(ctx) => out["templates"] = serde_json::to_value(docker_migration::templates(ctx)).unwrap_or_default(),
+                Ok(ctx) => {
+                    out["templates"] = serde_json::to_value(docker_migration::templates(ctx)).unwrap_or_default();
+                    out["advice"] = json!(docker_migration::advice(ctx));
+                }
                 Err(why) => out["problem"] = json!(why),
             }
             Ok(out)
@@ -142,6 +147,11 @@ pub struct ShellBody {
     /// `manual` (templates and edits) or `ai` (a draft that was reviewed).
     #[serde(default)]
     source: String,
+    /// What the agent runs by itself when a step fails at or after `rollback_from` (agents that can; others ignore it).
+    #[serde(default)]
+    rollback: Vec<ShellStep>,
+    #[serde(default)]
+    rollback_from: usize,
 }
 
 /// POST /docker/shell — queue a run of the steps on the host.
@@ -156,6 +166,12 @@ pub async fn run(state: web::Data<AppState>, user: AuthUser, body: web::Json<She
         return Err(ApiError::bad("source must be manual or ai"));
     }
     check_shell_steps(&b.steps).map_err(ApiError::bad)?;
+    if !b.rollback.is_empty() {
+        check_shell_steps(&b.rollback).map_err(|e| ApiError::bad(format!("rollback: {e}")))?;
+    }
+    if b.rollback_from >= b.steps.len() {
+        return Err(ApiError::bad("rollback_from must point at one of the steps"));
+    }
     let (actor, ip) = (user.username.clone(), user.ip.clone());
     let host = b.host_id;
     let id: Uuid = state
@@ -179,7 +195,11 @@ pub async fn run(state: web::Data<AppState>, user: AuthUser, body: web::Json<She
                 if open > 0 {
                     return Err(ApiError::Conflict("an update, patch or migration is already running on this host".into()));
                 }
-                let exec = json!({ "container": format!("docker:{name}"), "steps": b.steps, "source": if b.source.is_empty() { "manual" } else { b.source.as_str() } });
+                let mut exec = json!({ "container": format!("docker:{name}"), "steps": b.steps, "source": if b.source.is_empty() { "manual" } else { b.source.as_str() } });
+                if !b.rollback.is_empty() {
+                    exec["rollback"] = json!(b.rollback);
+                    exec["rollback_from"] = json!(b.rollback_from);
+                }
                 let msg = format!("migration console for {name}: {} step(s), requested by {actor}", b.steps.len());
                 let id: Uuid = diesel::insert_into(tasks::table)
                     .values((tasks::host_id.eq(host), tasks::kind.eq("docker_shell"), tasks::status.eq("queued"), tasks::requested_by.eq(&actor), tasks::message.eq(&msg), tasks::exec.eq(Some(exec.clone()))))

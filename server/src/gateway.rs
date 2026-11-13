@@ -532,7 +532,14 @@ pub fn claim_due_commands(c: &mut PgConnection, state: &AppState, host_id: Uuid)
                     mark_failed(c, id, "the migration steps are not valid", now)?;
                     continue;
                 }
-                CommandAction::DockerShell { container: e.get("container").and_then(|v| v.as_str()).unwrap_or("").to_string(), steps, source: e.get("source").and_then(|v| v.as_str()).unwrap_or("").to_string() }
+                let rollback: Vec<croustypatch_common::protocol::ShellStep> = e.get("rollback").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+                CommandAction::DockerShell {
+                    container: e.get("container").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    steps,
+                    source: e.get("source").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    rollback,
+                    rollback_from: e.get("rollback_from").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                }
             }
             None => {
                 mark_failed(c, id, "unknown task kind", now)?;

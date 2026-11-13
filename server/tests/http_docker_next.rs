@@ -207,3 +207,50 @@ async fn an_unusable_ai_answer_is_reported_not_run() {
     let (st, b) = call(&app, TestRequest::post().uri("/api/v1/docker/migration-plan").cookie(ck).set_json(json!({"host_id": host, "container": "db", "to": "1;id"}))).await;
     assert_eq!(st, 400, "{b}");
 }
+
+#[actix_web::test]
+async fn a_console_run_marks_the_container_as_updating_and_carries_its_rollback_to_the_agent() {
+    let db = support::TestDb::new();
+    let app = app(&db).await;
+    let ck = admin(&app).await;
+    let caps = json!({"capabilities": croustypatch_common::protocol::capability::ALL});
+    let host: Uuid = diesel::insert_into(hosts::table).values((hosts::hostname.eq("docker-r"), hosts::public_key_pem.eq("pem"), hosts::status.eq("online"), hosts::modules.eq(json!({"docker": true})), hosts::facts.eq(caps))).returning(hosts::id).get_result(&mut db.conn()).unwrap();
+    for (name, image, tag) in [("supabase-db", "supabase/postgres:17.6.1.136", "17.11.0.019"), ("other-db", "postgres:17-alpine", "17.6-alpine")] {
+        diesel::insert_into(host_packages::table)
+            .values((host_packages::host_id.eq(host), host_packages::name.eq(format!("docker:{name}")), host_packages::source.eq("docker"), host_packages::version.eq(format!("{image} @abc")), host_packages::meta.eq(json!({
+                "image": image, "project": "s", "service": "db", "compose": {"dir": "/opt/stacks/s", "files": ["/opt/stacks/s/docker-compose.yml"]},
+                "latest": {"tag": tag, "major": false, "apply": {"mode": "manual", "reason": "database"}}
+            }))))
+            .execute(&mut db.conn())
+            .unwrap();
+    }
+    // a patch release of a database is a plain image change with a backup, not a move of its data
+    let (st, m) = call(&app, TestRequest::get().uri(&format!("/api/v1/docker/migration?host_id={host}&container=supabase-db")).cookie(ck.clone())).await;
+    assert_eq!(st, 200, "{m}");
+    assert_eq!(m["templates"][0]["id"], json!("db-update"), "{m}");
+    assert!(m["advice"][0].as_str().unwrap().starts_with("Same PostgreSQL major version"));
+    assert_eq!(m["auto_rollback"], json!(true));
+    let text = m["templates"][0]["steps"].to_string();
+    assert!(!text.contains("docker stop"), "the data is not touched: {text}");
+
+    let steps = json!([{"title": "Back up", "command": "true"}, {"title": "Change", "command": "true"}, {"title": "Start", "command": "true"}]);
+    let rollback = json!([{"title": "Put back", "command": "true"}]);
+    let post = |body: serde_json::Value| TestRequest::post().uri("/api/v1/docker/shell").cookie(ck.clone()).set_json(body);
+    for bad in [json!({"host_id": host, "container": "supabase-db", "steps": steps, "rollback": rollback, "rollback_from": 3}), json!({"host_id": host, "container": "supabase-db", "steps": steps, "rollback": [{"title": "", "command": "x"}], "rollback_from": 1})] {
+        let (st, b) = call(&app, post(bad.clone())).await;
+        assert_eq!(st, 400, "{bad} -> {b}");
+    }
+    let (st, r) = call(&app, post(json!({"host_id": host, "container": "supabase-db", "steps": steps, "rollback": rollback, "rollback_from": 1}))).await;
+    assert_eq!(st, 202, "{r}");
+    // the Docker page shows it as being updated while the run is open (it did not before)
+    let (_, list) = call(&app, TestRequest::get().uri("/api/v1/docker").cookie(ck.clone())).await;
+    let by = |n: &str| list["containers"].as_array().unwrap().iter().find(|c| c["name"] == json!(n)).unwrap().clone();
+    assert_eq!(by("supabase-db")["open_task"]["status"], json!("queued"), "{list}");
+    assert_eq!(by("other-db")["open_task"], serde_json::Value::Null, "only the container the run is about");
+    // and the agent is sent the rollback with the steps
+    let state = db.state();
+    actix_web::rt::time::sleep(std::time::Duration::from_secs(2)).await;
+    let cmds = croustypatch_server::gateway::claim_due_commands(&mut db.conn(), &state, host).unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&cmds[0].payload).unwrap();
+    assert_eq!((payload["action"]["rollback"].clone(), payload["action"]["rollback_from"].clone()), (rollback, json!(1)), "{payload}");
+}

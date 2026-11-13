@@ -364,11 +364,15 @@ export interface LogEntry { ts: string; source: 'tasks' | 'notifications' | 'rep
 
 /** One command of the Docker migration console. */
 export interface ShellStep { title: string; command: string }
-export interface MigrationTemplate { id: string; title: string; description: string; steps: ShellStep[]; rollback: ShellStep[] }
+export interface MigrationTemplate { id: string; title: string; description: string; steps: ShellStep[]; rollback: ShellStep[]; rollback_from: number }
 /** GET /docker/migration: the prebuilt lines for a container and what this user, host and server can do with them. */
 export interface MigrationInfo {
   container: string; image: string; suggested: string | null; to: string; family: string;
   can_run: boolean; docker_module: boolean; agent_ready: boolean; ai: { available: boolean };
+  /** The agent puts things back by itself when a step fails after the first change (agents 0.10.1+). */
+  auto_rollback: boolean;
+  /** What to know before using these templates (same major version, PostgreSQL 18 mount, Supabase…). */
+  advice: string[];
   templates: MigrationTemplate[]; problem?: string;
 }
 /** POST /docker/migration-plan: a draft written by the AI provider, to be read before anything runs. */
