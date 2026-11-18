@@ -644,7 +644,12 @@ pub async fn ws_tunnel(req: HttpRequest, body: web::Payload, state: web::Data<Ap
                     Some(m) => { if session.text(serde_json::to_string(&m).unwrap()).await.is_err() { break; } }
                     None => break,
                 },
-                _ = ping.tick() => { if session.ping(b"").await.is_err() { break; } }
+                // a WebSocket ping, and the same thing as a data frame: a proxy that relays only data frames still keeps the
+                // agent's silence timer fed
+                _ = ping.tick() => {
+                    if session.ping(b"").await.is_err() { break; }
+                    if session.text(serde_json::to_string(&ServerMessage::Keepalive).unwrap()).await.is_err() { break; }
+                }
             }
         }
         if st.hub.unregister(host_id, sid) {

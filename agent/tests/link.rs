@@ -80,3 +80,11 @@ fn a_silent_tunnel_is_taken_for_dead_after_three_missed_server_pings() {
     assert!(!tunnel_is_dead(D::from_secs(31), limit), "one missed ping is not enough");
     assert!(tunnel_is_dead(D::from_secs(91), limit));
 }
+
+#[test]
+fn the_server_keepalive_is_a_text_frame_agents_understand() {
+    use croustypatch_common::protocol::ServerMessage;
+    let text = serde_json::to_string(&ServerMessage::Keepalive).unwrap();
+    assert_eq!(text, r#"{"type":"keepalive"}"#);
+    assert!(matches!(serde_json::from_str::<ServerMessage>(&text), Ok(ServerMessage::Keepalive)));
+}

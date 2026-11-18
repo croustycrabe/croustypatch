@@ -3,6 +3,18 @@
 All notable changes to CroustyPatch. Versions follow the server, agent and desktop app, which are released together.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.10.2]
+
+### Fixed
+- Agents behind a reverse proxy that relays only WebSocket data frames (Zoraxy, as seen after a domain change) saw no
+  frame from the server for 90 s, took the tunnel for dead and reconnected every 90 s, flapping online/offline. The
+  server now sends a `keepalive` text frame every 30 s next to the WebSocket ping. Agents before 0.10.2 ignore it
+  (they log it as an unreadable message and stay connected).
+
+### Documentation
+- Behind Zoraxy, **WebSocket Custom Headers** must be on for the agents' WebSocket (the `Authorization` header is not
+  copied otherwise, which gives every agent a 401).
+
 ## [0.10.1]
 
 ### Fixed

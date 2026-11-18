@@ -75,6 +75,12 @@ Configuration is by flag or environment variable (`croustypatch-server --help`):
   in `CROUSTYPATCH_TRUSTED_PROXIES`**; set that list to your proxy's address. The session cookie gets the
   `Secure` flag when the proxy reports `https`.
 
+**Zoraxy.** On the proxy host's *Advance Settings*, switch **WebSocket Custom Headers** on. Agents authenticate the
+WebSocket upgrade with an `Authorization` header, and without that option Zoraxy does not copy it to the upstream
+connection: every agent then gets a 401 ("the server refuses this agent's identity"). If agents connect and drop every
+90 seconds (`no frame from the server`), the proxy is relaying data frames only: update the agents to 0.10.2, whose
+server sends a data-frame keepalive next to the WebSocket ping.
+
 nginx must pass the WebSocket upgrade for `/api/v1/agent/ws`:
 
 ```nginx

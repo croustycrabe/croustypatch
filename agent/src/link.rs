@@ -177,6 +177,7 @@ async fn pull_session(link: &Link, out_rx: &mut mpsc::UnboundedReceiver<AgentMes
                 Some(Ok(Message::Text(t))) => match serde_json::from_str::<ServerMessage>(&t) {
                     Ok(ServerMessage::Command(c)) => { link.accept(&c); }
                     Ok(ServerMessage::Ping) => link.spawn_inventory(),
+                    Ok(ServerMessage::Keepalive) => {}
                     Ok(ServerMessage::Settings(s)) => link.settings(s),
                     Ok(ServerMessage::Welcome { heartbeat_secs }) => tracing::debug!(heartbeat_secs, "welcome"),
                     Err(e) => tracing::warn!("unreadable server message: {e}"),

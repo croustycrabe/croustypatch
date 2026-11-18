@@ -310,6 +310,10 @@ pub enum ServerMessage {
     Command(SignedCommand),
     /// Ask for a fresh inventory right away.
     Ping,
+    /// Sent every 30 s next to the WebSocket ping, as a text frame: some reverse proxies relay only data frames and
+    /// swallow control frames, so the agent would see a silent tunnel and reconnect every 90 s. Agents before 0.10.2
+    /// log it as an unreadable message and ignore it (it still counts as a frame from the server).
+    Keepalive,
 }
 
 /// Server-signed command envelope. `payload` is the exact JSON text that was signed.
