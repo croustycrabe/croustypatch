@@ -1,0 +1,19 @@
+namespace: croustypatch
+name: fleet
+version: 0.1.0
+readme: README.md
+authors:
+  - CroustyPatch contributors
+description: Install, enrol and remove CroustyPatch agents, and read fleet state, from Ansible.
+license:
+  - MIT
+repository: https://github.com/croustycrabe/croustypatch
+tags:
+  - patching
+  - security
+  - monitoring
+dependencies: {}
+build_ignore:
+  - __pycache__
+  - "*.pyc"
+  - .gitignore

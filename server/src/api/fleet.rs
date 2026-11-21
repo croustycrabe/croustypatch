@@ -467,6 +467,8 @@ pub struct NewToken {
     max_uses: Option<i32>,
     /// Modules for the hosts enrolled with this token; absent = the defaults (Settings > Modules) at enrolment.
     modules: Option<serde_json::Value>,
+    /// Tie the token to one host: enrolment from any other hostname is refused.
+    hostname: Option<String>,
 }
 
 pub async fn create_token(state: web::Data<AppState>, user: AuthUser, body: web::Json<NewToken>) -> ApiResult<HttpResponse> {
@@ -490,6 +492,11 @@ pub async fn create_token(state: web::Data<AppState>, user: AuthUser, body: web:
         }
         None => None,
     };
+    let bound_host = match b.hostname.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
+        Some(h) if h.len() <= 255 && h.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) => Some(h.to_ascii_lowercase()),
+        Some(_) => return Err(ApiError::bad("hostname must be at most 255 letters, digits, '.', '-' or '_'")),
+        None => None,
+    };
     let token = format!("cpt_{}", random_token(24));
     let hash = token_hash(&token);
     let row: EnrollmentToken = state
@@ -505,10 +512,11 @@ pub async fn create_token(state: web::Data<AppState>, user: AuthUser, body: web:
                     enrollment_tokens::max_uses.eq(max_uses),
                     enrollment_tokens::created_by.eq(&user.username),
                     enrollment_tokens::modules.eq(&modules),
+                    enrollment_tokens::hostname.eq(&bound_host),
                 ))
                 .returning(EnrollmentToken::as_returning())
                 .get_result(c)?;
-            audit::record(c, Event::new(&user.username, "enrollment.token_created").target("token", &t.id.to_string()).details(json!({"label": t.label, "max_uses": max_uses, "hours": hours, "modules": t.modules})).ip(&user.ip))?;
+            audit::record(c, Event::new(&user.username, "enrollment.token_created").target("token", &t.id.to_string()).details(json!({"label": t.label, "max_uses": max_uses, "hours": hours, "modules": t.modules, "hostname": t.hostname})).ip(&user.ip))?;
             Ok(t)
         })
         .await?;

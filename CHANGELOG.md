@@ -3,6 +3,15 @@
 All notable changes to CroustyPatch. Versions follow the server, agent and desktop app, which are released together.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+### Added
+- Ansible collection `croustypatch.fleet` (`ansible/`): `agent` installs and enrols an agent, verifies it against the
+  server (right server, known agent id, seen running) and removes it; `host_info` reads host records. See `docs/ansible.md`.
+- Enrolment tokens can be tied to one hostname (`hostname` in `POST /enrollment-tokens`): another host cannot spend them.
+- `croustypatch-agent status` (JSON) and `croustypatch-agent uninstall [--purge]`; installer option
+  `CROUSTYPATCH_IF_MISSING=1` (enrol only when the host has no identity yet).
+
 ## [0.10.2]
 
 ### Fixed

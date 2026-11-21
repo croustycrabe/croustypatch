@@ -107,6 +107,8 @@ pub struct EnrollmentToken {
     pub created_by: String,
     pub created_at: Ts,
     pub modules: Option<Value>,
+    /// Only a host with this (lowercase) name can use the token.
+    pub hostname: Option<String>,
 }
 
 #[derive(Queryable, Selectable, Serialize, Clone, Debug)]
