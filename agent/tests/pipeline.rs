@@ -72,16 +72,32 @@ async fn when_the_rollback_also_fails_the_host_is_isolated_and_evidence_is_froze
 
 #[tokio::test]
 async fn a_failed_apply_rolls_back_when_allowed_and_fails_cleanly_when_not() {
-    let mut r = rig(json!({"installed": [pkg("libssl3", "1.0", "2.0", true)], "fail_apply": true}));
+    let mut r = rig(json!({"installed": [pkg("libssl3", "1.0", "2.0", true)], "fail_apply_partway": true}));
     let id = Uuid::new_v4();
     r.send(id, apply(&["libssl3"], ExecPolicy { soak_minutes: 0, auto_rollback: true, ..Default::default() }));
     assert_eq!(r.until_terminal(id, 15).await.last().unwrap().status, TaskStatus::RolledBack);
+    assert_eq!(r.version("libssl3"), "1.0");
 
     let id2 = Uuid::new_v4();
     r.send(id2, apply(&["libssl3"], ExecPolicy { soak_minutes: 0, auto_rollback: false, ..Default::default() }));
     let last = r.until_terminal(id2, 15).await.pop().unwrap();
     assert_eq!(last.status, TaskStatus::Failed);
     assert!(last.message.contains("auto-rollback is disabled"), "{}", last.message);
+}
+
+/// A locked package database fails the update and would fail the rollback too: that must not isolate a healthy host.
+#[tokio::test]
+async fn an_apply_that_changed_nothing_is_neither_rolled_back_nor_isolated() {
+    let mut r = rig(json!({"installed": [pkg("libssl3", "1.0", "2.0", true)], "fail_apply": true, "fail_restore": true}));
+    let id = Uuid::new_v4();
+    r.send(id, apply(&["libssl3"], ExecPolicy { soak_minutes: 0, auto_rollback: true, ..Default::default() }));
+    let updates = r.until_terminal(id, 15).await;
+    let seq = statuses(&updates);
+    assert!(!seq.contains(&TaskStatus::RollingBack) && !seq.contains(&TaskStatus::Quarantined), "{seq:?}");
+    let last = updates.last().unwrap();
+    assert_eq!(last.status, TaskStatus::Failed, "{updates:?}");
+    assert!(last.message.contains("nothing was changed"), "{}", last.message);
+    assert!(!r.agent.cfg.forensics_dir().join(id.to_string()).exists());
 }
 
 #[tokio::test]

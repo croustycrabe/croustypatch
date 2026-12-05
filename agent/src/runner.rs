@@ -384,6 +384,10 @@ async fn apply_updates(agent: &Agent, id: Uuid, requested: Vec<String>, retag: s
         }
     }
 
+    if !agent.runner.dry_run && matches!(agent.backend, Backend::Pacman) && std::path::Path::new(pkg::pacman::LOCK).exists() {
+        return Err(anyhow!("another package operation holds {} (a pacman or yay window still open?). Nothing was changed. Finish it, then retry; if no pacman is running the file is left over and can be removed", pkg::pacman::LOCK));
+    }
+
     let baseline = run_probes(agent, &exec.probes).await;
     let ignored: Vec<usize> = baseline.iter().enumerate().filter(|(_, r)| r.is_err()).map(|(i, _)| i).collect();
     for i in &ignored {
@@ -401,6 +405,13 @@ async fn apply_updates(agent: &Agent, id: Uuid, requested: Vec<String>, retag: s
     agent.update(id, TaskStatus::Running, format!("applying {} update(s)", names.len()), log, vec![], false);
     if let Err(e) = agent.backend.apply(&agent.runner, &names, log).await {
         log.line(format!("apply failed: {e:#}"));
+        // A package manager that gave up before touching anything (database locked, mirror unreachable, a conflict)
+        // leaves nothing to undo: a rollback would fail for the same reason and isolate a healthy host.
+        if let Ok(now) = agent.backend.inventory(&agent.runner).await {
+            if pkg::diff(&before, &pkg::installed_map(&now)).is_empty() {
+                return Err(anyhow!("update failed, nothing was changed on this host: {e:#}"));
+            }
+        }
         if exec.auto_rollback {
             restore_and_verify(agent, id, &rp, &exec.probes, &ignored, &format!("update failed: {e:#}"), log).await;
             return Ok(());

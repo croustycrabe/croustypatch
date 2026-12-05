@@ -18,6 +18,9 @@ pub struct MockDb {
     /// Make `apply` fail, to test the failure path.
     #[serde(default)]
     pub fail_apply: bool,
+    /// Make `apply` fail after it has changed the packages (a failing hook or maintainer script).
+    #[serde(default)]
+    pub fail_apply_partway: bool,
     /// Make `restore` fail, to test the double-failure protocol.
     #[serde(default)]
     pub fail_restore: bool,
@@ -91,9 +94,12 @@ impl Mock {
             }
         }
         // `db.installed` borrow ended above; persist.
-        let flag = db.reboot_required;
-        let _ = flag;
-        self.save(&db)
+        let partway = db.fail_apply_partway;
+        self.save(&db)?;
+        if partway {
+            bail!("mock: apply failed partway on purpose");
+        }
+        Ok(())
     }
 
     pub async fn restore(&self, rp: &RestorePoint) -> Result<()> {

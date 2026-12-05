@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 ## [0.10.3]
 
 ### Fixed
+- A system update that failed **without changing anything** (for example because another `pacman` window held the
+  database lock) was treated as a broken update: the rollback failed for the same reason and the agent isolated the host
+  from the network. It now just reports the failure, with the package manager's own message. On Arch a held lock is
+  refused before anything starts.
 - Arch Linux: pending updates were only as recent as the last `pacman -Sy` or `-Syu` typed on the machine, so a host
   could show no updates for days while there were many. Without `checkupdates` (pacman-contrib) the agent read the
   system's repository database, which nothing refreshes. The agent now keeps its own copy in

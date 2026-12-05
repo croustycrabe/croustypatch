@@ -18,6 +18,8 @@ use uuid::Uuid;
 /// machine open to a partial upgrade. Outside the 0700 state directory: pacman downloads as the `alpm` user.
 const CHECK_DB: &str = "/var/cache/croustypatch/pacman-sync";
 const LOCAL_DB: &str = "/var/lib/pacman/local";
+/// Held while any pacman changes the system.
+pub const LOCK: &str = "/var/lib/pacman/db.lck";
 /// A little under the hourly inventory, so each of those syncs; extra inventories in between reuse the result.
 const MAX_AGE: Duration = Duration::from_secs(55 * 60);
 /// After a failed sync (it can take the full five minutes on a black-holed network), do not try again at once: the
@@ -169,7 +171,7 @@ pub fn snapshot(task: Uuid, names: &[String], installed: &HashMap<String, String
 pub async fn apply(r: &Runner, log: &TaskLog) -> Result<()> {
     let out = r.mutate(Cmd::new("pacman", &["-Syu", "--noconfirm"]).timeout(3600), log).await?;
     if !out.ok() {
-        bail!("pacman -Syu exited with {}", out.code);
+        bail!("pacman -Syu exited with {}: {}", out.code, out.stderr.trim().lines().last().unwrap_or(""));
     }
     Ok(())
 }
@@ -181,7 +183,7 @@ pub async fn restore(r: &Runner, rp: &RestorePoint, log: &TaskLog) -> Result<()>
     }
     let out = r.mutate(Cmd::new("pacman", &["-U", "--noconfirm"]).args(files).timeout(3600), log).await?;
     if !out.ok() {
-        bail!("pacman -U exited with {}", out.code);
+        bail!("pacman -U exited with {}: {}", out.code, out.stderr.trim().lines().last().unwrap_or(""));
     }
     Ok(())
 }
