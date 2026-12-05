@@ -3,6 +3,16 @@
 All notable changes to CroustyPatch. Versions follow the server, agent and desktop app, which are released together.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.10.3]
+
+### Fixed
+- Arch Linux: pending updates were only as recent as the last `pacman -Sy` or `-Syu` typed on the machine, so a host
+  could show no updates for days while there were many. Without `checkupdates` (pacman-contrib) the agent read the
+  system's repository database, which nothing refreshes. The agent now keeps its own copy in
+  `/var/cache/croustypatch/pacman-sync` (the system database is never touched), syncs it with the hourly inventory and
+  on *Scan now*, and no longer needs pacman-contrib. If the mirrors cannot be reached it keeps the last list and
+  logs a warning (a host that has never reached them shows the system database's view).
+
 ## [0.10.2]
 
 ### Fixed
