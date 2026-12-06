@@ -19,7 +19,7 @@ export function AiProfiles({ ai, onChange, writable }: { ai: AiSettings; onChang
   const set = (id: string, patch: Partial<AiProfile>) => onChange({ ...ai, profiles: ai.profiles.map((p) => (p.id === id ? { ...p, ...patch } : p)) });
   const add = () => onChange({ ...ai, profiles: [...ai.profiles, { id: newId(), name: '', tier: 'simple', base_url: '', model: '', api_key: '', enabled: true, timeout_secs: 90 }] });
   const remove = (id: string) => onChange({ ...ai, profiles: ai.profiles.filter((p) => p.id !== id), use: Object.fromEntries(Object.entries(ai.use).filter(([, v]) => v !== id)) });
-  const setUse = (k: 'context_validation' | 'docker_upgrade', v: string) => {
+  const setUse = (k: 'context_validation' | 'docker_upgrade' | 'docker_advice', v: string) => {
     const use = { ...ai.use };
     if (v) use[k] = v; else delete use[k];
     onChange({ ...ai, use });
@@ -64,7 +64,7 @@ export function AiProfiles({ ai, onChange, writable }: { ai: AiSettings; onChang
       {writable && <div><Button small onClick={add}><Plus size={14} aria-hidden="true" /> {t('settings.ai.add')}</Button></div>}
       {ai.profiles.length > 0 && (
         <div className="form-grid">
-          {(['context_validation', 'docker_upgrade'] as const).map((k) => (
+          {(['context_validation', 'docker_upgrade', 'docker_advice'] as const).map((k) => (
             <Field key={k} label={t(`settings.ai.use.${k}` as 'settings.ai.use.context_validation')} hint={t(`settings.ai.use.${k}_hint` as 'settings.ai.use.context_validation_hint')}>{(i) => (
               <Select id={i} value={ai.use[k] ?? ''} disabled={!writable} onChange={(e) => setUse(k, e.target.value)}>
                 <option value="">{t('settings.ai.use.auto')}</option>
