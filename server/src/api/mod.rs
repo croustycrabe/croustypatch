@@ -52,6 +52,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("/users/{id}", web::patch().to(admin::update_user))
             .route("/users/{id}", web::delete().to(admin::delete_user))
             .route("/roles", web::get().to(admin::list_roles))
+            .route("/roles/permissions", web::get().to(admin::role_permissions))
             .route("/roles", web::post().to(admin::create_role))
             .route("/roles/{id}", web::put().to(admin::update_role))
             .route("/roles/{id}", web::delete().to(admin::delete_role))

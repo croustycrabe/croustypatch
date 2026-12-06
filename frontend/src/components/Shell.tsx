@@ -46,6 +46,7 @@ export const NAV_GROUPS: { label: MessageKey; items: NavItem[] }[] = [
       { href: '/audit', key: 'nav.audit', perm: 'audit:read', icon: ClipboardText },
       { href: '/logs', key: 'nav.logs', perm: 'audit:read', icon: Scroll },
       { href: '/users', key: 'nav.users', perm: 'users:read', icon: UserGear },
+      { href: '/roles', key: 'nav.roles', perm: 'roles:read', icon: ShieldCheck },
       { href: '/notifications', key: 'nav.notifications', perm: 'settings:read', icon: Bell },
       { href: '/settings', key: 'nav.settings', perm: 'settings:read', icon: Gear },
     ],
