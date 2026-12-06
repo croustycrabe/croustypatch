@@ -42,7 +42,7 @@ pub fn spawn(state: web::Data<AppState>) {
 
 fn plan_all(c: &mut PgConnection, state: &AppState) -> ApiResult<usize> {
     let now = Utc::now();
-    let ai = crate::api::admin::load_setting(c, state, "ai").ok().and_then(|v| crate::ai::AiConfig::from_setting(&v)).map(crate::ai::Provider);
+    let ai = crate::api::admin::load_setting(c, state, "ai").ok().and_then(|v| crate::ai::AiConfig::for_use(&v, crate::ai::UseCase::ContextValidation)).map(crate::ai::Provider);
     let ids: Vec<Uuid> = host_packages::table.filter(host_packages::candidate.is_not_null()).select(host_packages::host_id).distinct().load(c)?;
     let mut created = 0;
     for id in ids {

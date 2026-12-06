@@ -328,9 +328,13 @@ export interface Layout {
   widgets: { id: string; visible: boolean; size: 'xs' | 'sm' | 'md' | 'lg' }[];
 }
 
+/** One AI endpoint. `simple` = cheap model (risk validation), `complex` = stronger model (Docker upgrade plans). The key is never returned: `api_key_set` says one is stored. */
+export interface AiProfile { id: string; name: string; tier: 'simple' | 'complex'; base_url: string; model: string; api_key: string; api_key_set?: boolean; enabled: boolean; timeout_secs?: number }
+export interface AiSettings { profiles: AiProfile[]; use: { context_validation?: string; docker_upgrade?: string } }
+
 export interface Settings {
   modules: Modules;
-  ai: { enabled: boolean; provider: string; base_url: string; model: string; api_key: string; api_key_set?: boolean };
+  ai: AiSettings;
   connectivity: { mode: 'connected' | 'air_gapped' };
   agent: { heartbeat_secs: number };
   /** What stays reachable while a host is isolated, besides the server. */

@@ -2,8 +2,20 @@
 
 ## AI-assisted contextual risk
 
-*Settings > AI*: any OpenAI-compatible chat API (Ollama, vLLM, LocalAI, OpenAI…): base URL (Ollama:
-`http://host:11434/v1`), model, optional key (stored encrypted). **Test provider** makes a real round trip.
+*Settings > AI*: a list of **profiles**, each an OpenAI-compatible chat API (Ollama, vLLM, LocalAI, OpenAI…): name,
+base URL (Ollama: `http://host:11434/v1`), model, optional key (stored encrypted, never returned: an empty key on
+save keeps the stored one), timeout, enabled, and a **tier**. **Test** on a profile makes a real round trip
+(`POST /ai/test {"profile": "<id>"}`; without a body, the profile serving context validation).
+
+- `simple` tier: a small, cheap model, for **context validation** (contextual risk in the planner/scheduler and the
+  "Ask the AI" opinion on a task).
+- `complex` tier: a stronger model, for the **Docker upgrade** plan (AI draft of a container migration), and later
+  Docker suggestions.
+
+The setting is `{ "profiles": [...], "use": { "context_validation": "<id>", "docker_upgrade": "<id>" } }`. A use-case
+without a mapping takes the first enabled profile of its tier, then any enabled profile. A mapping to a profile that
+is switched off means no AI for that use; a mapping to a deleted profile falls back as if unmapped. The legacy
+single-config setting (`enabled`, `base_url`, `model`, `api_key`) is migrated on read into one profile used for both.
 
 A policy with **AI mode** asks the model for one thing only: the **contextual risk** of a patch batch (how dangerous
 it is to leave this machine unpatched), as strict JSON with its reasons. Everything else stays deterministic: the

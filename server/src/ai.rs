@@ -20,14 +20,111 @@ pub struct AiConfig {
     pub timeout_secs: u64,
 }
 
+/// What an AI call is for; each use-case is mapped to a profile in the `ai` setting (`use`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UseCase {
+    /// Contextual-risk validation (planner, scheduler, task review): small and cheap models are enough.
+    ContextValidation,
+    /// Docker upgrade migration plan (and future Docker suggestions): wants a stronger model.
+    DockerUpgrade,
+}
+
+impl UseCase {
+    pub const ALL: [UseCase; 2] = [UseCase::ContextValidation, UseCase::DockerUpgrade];
+    pub fn key(self) -> &'static str {
+        match self {
+            UseCase::ContextValidation => "context_validation",
+            UseCase::DockerUpgrade => "docker_upgrade",
+        }
+    }
+    fn tier(self) -> &'static str {
+        match self {
+            UseCase::ContextValidation => "simple",
+            UseCase::DockerUpgrade => "complex",
+        }
+    }
+}
+
+pub const TIERS: [&str; 2] = ["simple", "complex"];
+
+/// Bring any stored/submitted `ai` setting to the current shape `{ profiles: [...], use: {...} }`.
+/// The legacy shape (one flat config: enabled, base_url, model, api_key, timeout_secs) becomes a single profile
+/// used for both use-cases. Missing ids are generated. Secrets are left untouched (still in clear in memory).
+pub fn normalize_setting(v: &Value) -> Value {
+    let str_of = |o: &Value, k: &str| o.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    if !v.get("profiles").is_some_and(|p| p.is_array()) {
+        let has_legacy = ["base_url", "model", "api_key"].iter().any(|k| !str_of(v, k).is_empty());
+        if !has_legacy {
+            return json!({ "profiles": [], "use": {} });
+        }
+        let mut p = json!({
+            "id": "default", "name": "Default", "tier": "simple",
+            "base_url": str_of(v, "base_url"), "model": str_of(v, "model"), "api_key": v.get("api_key").and_then(|x| x.as_str()).unwrap_or(""),
+            "enabled": v.get("enabled").and_then(|x| x.as_bool()) == Some(true),
+        });
+        if let Some(t) = v.get("timeout_secs").and_then(|x| x.as_u64()) {
+            p["timeout_secs"] = json!(t);
+        }
+        return json!({ "profiles": [p], "use": { "context_validation": "default", "docker_upgrade": "default" } });
+    }
+    let profiles: Vec<Value> = v["profiles"]
+        .as_array()
+        .map(|a| a.iter().filter(|p| p.is_object()).cloned().collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mut p| {
+            if str_of(&p, "id").is_empty() {
+                p["id"] = json!(uuid::Uuid::new_v4().to_string());
+            }
+            if !TIERS.contains(&str_of(&p, "tier").as_str()) {
+                p["tier"] = json!("simple");
+            }
+            p
+        })
+        .collect();
+    let mut uses = serde_json::Map::new();
+    for u in UseCase::ALL {
+        let id = v.get("use").map(|m| str_of(m, u.key())).unwrap_or_default();
+        if !id.is_empty() {
+            uses.insert(u.key().into(), json!(id));
+        }
+    }
+    json!({ "profiles": profiles, "use": uses })
+}
+
 impl AiConfig {
-    /// From the `ai` setting; None when AI is switched off or not configured.
-    pub fn from_setting(v: &Value) -> Option<Self> {
-        let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-        if v.get("enabled").and_then(|x| x.as_bool()) != Some(true) || s("base_url").is_empty() || s("model").is_empty() {
+    fn from_profile(p: &Value) -> Option<Self> {
+        let s = |k: &str| p.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        if p.get("enabled").and_then(|x| x.as_bool()) != Some(true) || s("base_url").is_empty() || s("model").is_empty() {
             return None;
         }
-        Some(Self { base_url: s("base_url"), model: s("model"), api_key: Zeroizing::new(s("api_key")), timeout_secs: v.get("timeout_secs").and_then(|x| x.as_u64()).unwrap_or(90).clamp(5, 600) })
+        Some(Self { base_url: s("base_url"), model: s("model"), api_key: Zeroizing::new(s("api_key")), timeout_secs: p.get("timeout_secs").and_then(|x| x.as_u64()).unwrap_or(90).clamp(5, 600) })
+    }
+
+    /// The profile (a JSON object of the normalized setting) serving a use-case, with the fallbacks:
+    /// the mapped profile if it exists (usable only if enabled and complete: a mapped profile that is switched off
+    /// means AI is off for that use); otherwise the first usable profile of the matching tier, then any usable one.
+    pub fn resolve_profile(setting: &Value, uc: UseCase) -> Option<Value> {
+        let n = normalize_setting(setting);
+        let profiles = n["profiles"].as_array()?;
+        let usable = |p: &&Value| Self::from_profile(p).is_some();
+        if let Some(id) = n["use"].get(uc.key()).and_then(|x| x.as_str()) {
+            if let Some(p) = profiles.iter().find(|p| p["id"].as_str() == Some(id)) {
+                return Self::from_profile(p).map(|_| p.clone());
+            }
+        }
+        profiles.iter().filter(usable).find(|p| p["tier"].as_str() == Some(uc.tier())).or_else(|| profiles.iter().find(usable)).cloned()
+    }
+
+    /// The provider for a use-case from the `ai` setting; None when AI is off or nothing is configured.
+    pub fn for_use(setting: &Value, uc: UseCase) -> Option<Self> {
+        Self::resolve_profile(setting, uc).and_then(|p| Self::from_profile(&p))
+    }
+
+    /// A given profile by id (tests from the settings page); None if unknown, switched off or incomplete.
+    pub fn for_profile(setting: &Value, id: &str) -> Option<Self> {
+        let n = normalize_setting(setting);
+        n["profiles"].as_array()?.iter().find(|p| p["id"].as_str() == Some(id)).and_then(Self::from_profile)
     }
 }
 
@@ -192,5 +289,65 @@ pub fn lower(l: RiskLevel) -> RiskLevel {
         RiskLevel::Critical => RiskLevel::High,
         RiskLevel::High => RiskLevel::Medium,
         _ => RiskLevel::Low,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prof(id: &str, tier: &str, enabled: bool) -> Value {
+        json!({ "id": id, "name": id, "tier": tier, "base_url": format!("http://{id}/v1"), "model": "m", "api_key": "k", "enabled": enabled })
+    }
+
+    #[test]
+    fn legacy_setting_becomes_one_profile_for_both_uses() {
+        let legacy = json!({ "enabled": true, "provider": "openai_compatible", "base_url": "http://x/v1", "model": "qwen", "api_key": "sek", "timeout_secs": 30 });
+        let n = normalize_setting(&legacy);
+        assert_eq!(n["profiles"].as_array().unwrap().len(), 1);
+        assert_eq!(n["use"], json!({ "context_validation": "default", "docker_upgrade": "default" }));
+        for uc in UseCase::ALL {
+            let c = AiConfig::for_use(&legacy, uc).expect("legacy config still works");
+            assert_eq!((c.base_url.as_str(), c.model.as_str(), c.api_key.as_str(), c.timeout_secs), ("http://x/v1", "qwen", "sek", 30));
+        }
+        // switched off or empty legacy configs stay off
+        assert!(AiConfig::for_use(&json!({ "enabled": false, "base_url": "http://x/v1", "model": "q" }), UseCase::DockerUpgrade).is_none());
+        assert!(AiConfig::for_use(&json!({ "enabled": false, "base_url": "", "model": "", "api_key": "" }), UseCase::DockerUpgrade).is_none());
+        assert_eq!(normalize_setting(&json!({ "enabled": false, "base_url": "", "model": "", "api_key": "" })), json!({ "profiles": [], "use": {} }));
+        // normalizing is idempotent
+        assert_eq!(normalize_setting(&n), n);
+    }
+
+    #[test]
+    fn profiles_parse_with_defaults() {
+        let n = normalize_setting(&json!({ "profiles": [ { "name": "a", "base_url": "u", "model": "m", "tier": "weird", "enabled": true }, "junk" ] }));
+        let p = &n["profiles"][0];
+        assert_eq!(n["profiles"].as_array().unwrap().len(), 1);
+        assert!(!p["id"].as_str().unwrap().is_empty(), "id generated");
+        assert_eq!(p["tier"], json!("simple"), "unknown tier falls back");
+        assert_eq!(AiConfig::for_use(&n, UseCase::ContextValidation).unwrap().timeout_secs, 90);
+    }
+
+    #[test]
+    fn selection_prefers_the_mapping_then_the_tier_then_anything() {
+        let s = json!({ "profiles": [prof("cheap", "simple", true), prof("big", "complex", true), prof("off", "complex", false)], "use": {} });
+        let id = |s: &Value, uc| AiConfig::resolve_profile(s, uc).map(|p| p["id"].as_str().unwrap().to_string());
+        assert_eq!(id(&s, UseCase::ContextValidation).as_deref(), Some("cheap"));
+        assert_eq!(id(&s, UseCase::DockerUpgrade).as_deref(), Some("big"));
+        // explicit mapping wins over the tier
+        let mapped = json!({ "profiles": s["profiles"], "use": { "context_validation": "big" } });
+        assert_eq!(id(&mapped, UseCase::ContextValidation).as_deref(), Some("big"));
+        // a mapped profile that is switched off means no AI for that use
+        let off = json!({ "profiles": s["profiles"], "use": { "docker_upgrade": "off" } });
+        assert_eq!(id(&off, UseCase::DockerUpgrade), None);
+        // a dangling mapping falls back to the tier
+        let dangling = json!({ "profiles": s["profiles"], "use": { "docker_upgrade": "gone" } });
+        assert_eq!(id(&dangling, UseCase::DockerUpgrade).as_deref(), Some("big"));
+        // no profile of the tier: any enabled one
+        let only_simple = json!({ "profiles": [prof("cheap", "simple", true)] });
+        assert_eq!(id(&only_simple, UseCase::DockerUpgrade).as_deref(), Some("cheap"));
+        // nothing enabled: none
+        assert_eq!(id(&json!({ "profiles": [prof("x", "simple", false)] }), UseCase::ContextValidation), None);
+        assert!(AiConfig::for_profile(&s, "off").is_none() && AiConfig::for_profile(&s, "big").is_some());
     }
 }
