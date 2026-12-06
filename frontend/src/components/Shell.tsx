@@ -1,5 +1,5 @@
 'use client';
-import { Bell, Cube, ClipboardText, Scroll, SquaresFour, Gear, HardDrives, House, Key, List, ListChecks, MagnifyingGlass, Package, Scales, ShieldCheck, ShieldWarning, SignOut, UserGear, UsersThree, Lock, Sun, Moon, type Icon } from '@phosphor-icons/react';
+import { Bell, Cube, ClipboardText, Scroll, SquaresFour, Gear, HardDrives, House, Key, List, ListChecks, MagnifyingGlass, Package, Scales, ShieldCheck, SignOut, UserGear, UsersThree, Lock, Sun, Moon, type Icon } from '@phosphor-icons/react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -31,7 +31,6 @@ export const NAV_GROUPS: { label: MessageKey; items: NavItem[] }[] = [
       { href: '/tasks', key: 'nav.tasks', perm: 'tasks:read', icon: ListChecks },
       { href: '/policies', key: 'nav.policies', perm: 'policies:read', icon: ShieldCheck },
       { href: '/waivers', key: 'nav.waivers', perm: 'waivers:read', icon: Scales },
-      { href: '/vulnerabilities', key: 'nav.vulns', perm: 'vulnerabilities:read', icon: ShieldWarning },
     ],
   },
   {

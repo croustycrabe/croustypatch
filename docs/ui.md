@@ -16,6 +16,13 @@ Panels: fleet status, **update status**, **patching** (next patch days with thei
 and a warning for machines no policy covers), **fleet resources**, packages most behind, vulnerabilities, systems, activity, app center.
 A layout saved before the tiles existed keeps its panels and gets the five original tiles back at the top; the new ones start hidden.
 
+**Vulnerabilities (0.11.0):** the dedicated page and menu entry are gone; `/vulnerabilities` redirects to the dashboard
+(client-side redirect page, the app is a static export). The API, waivers, planner, dashboard counters and MCP are
+unchanged. What the page showed now lives on the package lists as a **severity badge** (`none|low|medium|high|critical`,
+from `engine/severity.rs`: exploited or CVSS >= 9 critical, >= 7 high, >= 4 medium, > 0 low, a security update with no
+scored CVE medium, anything else "update"). It is served as `severity` on `GET /packages`, `GET /packages/{name}/hosts`
+and the packages of `GET /hosts/{id}`. The dashboard's critical CVE counter links to the packages with updates.
+
 ## Structure
 
 - **Sidebar** with grouped navigation (overview, fleet, patching, governance, administration), the **Add agent**
@@ -24,7 +31,7 @@ A layout saved before the tiles existed keeps its panels and gets the five origi
   public `GET /api/v1/server-info`); the desktop app center shows its own version in its header and the terminal app
   center after its title.
 - **Topbar** with the current section, the **⌘K / Ctrl+K command palette** (pages, hosts, actions) and the language toggle.
-- **Pages:** Dashboard · Hosts · Packages · Docker · Groups · App center · Tasks · Policies · Waivers · Vulnerabilities ·
+- **Pages:** Dashboard · Hosts · Packages · Docker · Groups · App center · Tasks · Policies · Waivers ·
   Audit · Logs · Agent tokens · Accounts and roles · Settings. Entries and actions are shown only if the signed-in role allows them.
 - **Panels:** forms and details that should not hide the page open as a slide-over (policy editor, task detail,
   package hosts, Add agent). Confirmations are small centred dialogs. Feedback is a toast; errors tied to a form stay inline.
