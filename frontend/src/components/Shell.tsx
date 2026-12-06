@@ -326,9 +326,10 @@ export function Shell({ children }: { children: ReactNode }) {
     if (booting) return;
     if (!me) router.replace('/login/');
     else if (me.must_change_password) router.replace('/password/');
+    else if (me.mfa_enroll_required) router.replace('/two-factor/');
   }, [booting, me, router]);
 
-  if (booting || !me || me.must_change_password) {
+  if (booting || !me || me.must_change_password || me.mfa_enroll_required) {
     return <div className="content"><Spinner /></div>;
   }
   return (

@@ -27,6 +27,10 @@ diesel::table! {
         language -> Text,
         created_at -> Timestamptz,
         last_login_at -> Nullable<Timestamptz>,
+        totp_secret -> Nullable<Text>,
+        totp_enabled -> Bool,
+        totp_recovery -> Jsonb,
+        totp_last_step -> Nullable<Int8>,
     }
 }
 

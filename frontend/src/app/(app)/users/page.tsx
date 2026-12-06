@@ -1,11 +1,11 @@
 'use client';
 import { useState } from 'react';
-import { Button, Check, ConfirmDialog, Dialog, Empty, Field, Notice, PageHeader, Select, Spinner, Table, Tabs, Tag, TextInput } from '@/components/ui';
+import { Button, Check, ConfirmDialog, Dialog, Empty, Field, Notice, PageHeader, Select, Spinner, Switch, Table, Tabs, Tag, TextInput } from '@/components/ui';
 import { allows, api } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 import { useAction, useApi } from '@/lib/hooks';
 import { useI18n } from '@/lib/i18n';
-import type { Role, UserRow } from '@/lib/types';
+import type { Role, Settings as SettingsT, UserRow } from '@/lib/types';
 
 const MODULES = ['dashboard', 'hosts', 'groups', 'policies', 'tasks', 'vulnerabilities', 'waivers', 'enrollment', 'audit', 'settings', 'users', 'roles'] as const;
 const ACTIONS = ['read', 'create', 'write', 'delete'] as const;
@@ -55,6 +55,8 @@ function Users() {
   const [uForm, setUForm] = useState<{ id?: string; username: string; display_name: string; email: string; password: string; role_id: string } | null>(null);
   const [reset, setReset] = useState<{ id: string; username: string; password: string } | null>(null);
   const [delUser, setDelUser] = useState<UserRow | null>(null);
+  const [reset2fa, setReset2fa] = useState<UserRow | null>(null);
+  const sec = useApi<SettingsT>(can('settings:read') ? '/settings' : null);
   const [rForm, setRForm] = useState<{ id?: string; name: string; description: string; perms: Set<string>; builtin: boolean } | null>(null);
   const [delRole, setDelRole] = useState<Role | null>(null);
 
@@ -84,22 +86,32 @@ function Users() {
       {act.error && !uForm && !rForm && !reset && <Notice kind="error">{act.error}</Notice>}
 
       {tab === 'users' && (!users.data ? (users.error ? <Notice kind="error">{users.error.message}</Notice> : <Spinner />) : (
-        <Table head={[t('users.username'), t('users.role'), t('users.last_login'), t('common.status'), t('common.actions')]} empty={users.data.length === 0 && <Empty>{t('common.empty')}</Empty>}>
+        <>
+        {can('settings:read') && sec.data && (
+          <div style={{ marginBottom: 16 }}>
+            <Switch checked={sec.data.security.require_2fa} disabled={!can('settings:write') || act.pending} onChange={(v) => void act.run(async () => { await api('PUT', '/settings/security', { require_2fa: v }); sec.reload(); })}>{t('users.2fa.require')}</Switch>
+            <p className="field__hint">{t('users.2fa.require.hint')}</p>
+          </div>
+        )}
+        <Table head={[t('users.username'), t('users.role'), t('users.2fa'), t('users.last_login'), t('common.status'), t('common.actions')]} empty={users.data.length === 0 && <Empty>{t('common.empty')}</Empty>}>
           {users.data.map((u) => (
             <tr key={u.id}>
               <td>{u.username}{u.is_fallback_admin && <> <Tag>{t('users.fallback')}</Tag></>}<span className="sub">{u.display_name || u.email || u.auth_source}</span></td>
               <td>{roleName(u.role_id)}</td>
+              <td>{u.auth_source !== 'local' ? <Tag>{t('users.2fa.sso')}</Tag> : u.two_factor ? <Tag tone="ok">{t('users.2fa.on')}</Tag> : '—'}</td>
               <td className="nowrap">{u.last_login_at ? date(u.last_login_at) : t('common.never')}</td>
               <td>{u.disabled ? <Tag>{t('users.disabled')}</Tag> : '—'}</td>
               <td><div className="row row--tight">
                 {can('users:write') && <Button small onClick={() => { act.clearError(); setUForm({ id: u.id, username: u.username, display_name: u.display_name, email: u.email ?? '', password: '', role_id: u.role_id }); }}>{t('common.edit')}</Button>}
                 {can('users:write') && u.id !== me?.id && <Button small onClick={() => void act.run(async () => { await api('PATCH', `/users/${u.id}`, { disabled: !u.disabled }); users.reload(); })}>{u.disabled ? t('users.enable') : t('users.disable')}</Button>}
+                {can('users:write') && u.auth_source === 'local' && u.two_factor && <Button small onClick={() => setReset2fa(u)}>{t('users.2fa.reset')}</Button>}
                 {can('users:write') && u.auth_source === 'local' && <Button small onClick={() => { act.clearError(); setReset({ id: u.id, username: u.username, password: '' }); }}>{t('users.reset')}</Button>}
                 {can('users:delete') && u.id !== me?.id && <Button small onClick={() => setDelUser(u)}>{t('common.delete')}</Button>}
               </div></td>
             </tr>
           ))}
         </Table>
+        </>
       ))}
 
       {tab === 'roles' && (!roles.data ? (roles.error ? <Notice kind="error">{roles.error.message}</Notice> : <Spinner />) : (
@@ -158,6 +170,7 @@ function Users() {
         )}
       </Dialog>
 
+      <ConfirmDialog danger message={reset2fa ? t('users.2fa.confirm_reset') : null} onNo={() => setReset2fa(null)} onYes={() => { const u = reset2fa!; setReset2fa(null); void act.run(async () => { await api('DELETE', `/users/${u.id}/2fa`); users.reload(); }); }} />
       <ConfirmDialog danger message={delUser ? t('users.confirm_delete') : null} onNo={() => setDelUser(null)} onYes={() => { const u = delUser!; setDelUser(null); void act.run(async () => { await api('DELETE', `/users/${u.id}`); users.reload(); }); }} />
       <ConfirmDialog danger message={delRole ? t('roles.confirm_delete') : null} onNo={() => setDelRole(null)} onYes={() => { const r = delRole!; setDelRole(null); void act.run(async () => { await api('DELETE', `/roles/${r.id}`); roles.reload(); }); }} />
     </>

@@ -13,6 +13,7 @@ pub mod error;
 pub mod gateway;
 pub mod icons;
 pub mod logs;
+pub mod mfa;
 pub mod models;
 pub mod modules;
 pub mod notify;
@@ -23,6 +24,7 @@ pub mod scheduler;
 pub mod schema;
 pub mod state;
 pub mod tls;
+pub mod totp;
 
 // `pq-sys` is only linked for its bundled libpq; keep the crate referenced.
 use pq_sys as _;
