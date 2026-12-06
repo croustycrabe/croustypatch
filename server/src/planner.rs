@@ -5,7 +5,7 @@ use crate::engine::policy::PolicyDef;
 use crate::engine::risk::{self, AssessInput, Assessment};
 use crate::error::{ApiError, ApiResult};
 use crate::models::{Host, HostPackage};
-use crate::schema::{host_group_members, host_packages, hosts, policies, policy_groups, task_events, tasks, vulnerabilities, waivers};
+use crate::schema::{host_findings, host_group_members, host_packages, hosts, policies, policy_groups, task_events, tasks, vulnerabilities, waivers};
 use chrono::{DateTime, Duration, Utc};
 use croustypatch_common::crypto::sha256_hex;
 use croustypatch_common::model::PolicyAction;
@@ -114,6 +114,30 @@ pub fn assess_input(host: &Host, batch: &[Candidate], cve_info: &HashMap<String,
 
 pub fn packages_json(batch: &[Candidate]) -> Value {
     json!(batch.iter().map(|c| json!({"name": c.pkg.name, "from": c.pkg.version, "to": c.candidate, "cves": c.pkg.cves, "is_security": c.pkg.is_security})).collect::<Vec<_>>())
+}
+
+/// Add the CVE ids that Wazuh reports for this host (table `host_findings`) to the candidates, matched by package name.
+/// The agent's own CVE ids stay; without findings the batch is returned unchanged. Their scores are then found by
+/// `load_cve_info` in `vulnerabilities`, where the Wazuh sync upserts them. Idempotent.
+pub fn with_findings(c: &mut PgConnection, host_id: Uuid, mut batch: Vec<Candidate>) -> ApiResult<Vec<Candidate>> {
+    if batch.is_empty() {
+        return Ok(batch);
+    }
+    let names: Vec<String> = batch.iter().map(|b| b.pkg.name.clone()).collect();
+    let rows: Vec<(String, String)> = host_findings::table.filter(host_findings::host_id.eq(host_id)).filter(host_findings::package.eq_any(names)).select((host_findings::package, host_findings::cve_id)).load(c)?;
+    if rows.is_empty() {
+        return Ok(batch);
+    }
+    for cand in &mut batch {
+        let mut cves: Vec<Value> = cand.pkg.cves.as_array().cloned().unwrap_or_default();
+        for (_, cve) in rows.iter().filter(|(p, _)| *p == cand.pkg.name) {
+            if !cves.iter().any(|x| x.as_str() == Some(cve.as_str())) {
+                cves.push(json!(cve));
+            }
+        }
+        cand.pkg.cves = Value::Array(cves);
+    }
+    Ok(batch)
 }
 
 pub fn load_cve_info(c: &mut PgConnection, batch: &[Candidate]) -> ApiResult<HashMap<String, (Option<f64>, bool)>> {
@@ -226,6 +250,7 @@ pub fn select(c: &mut PgConnection, host: &Host, pending: &[HostPackage], groups
             }
         }
         batch.sort_by(|a, b| a.pkg.name.cmp(&b.pkg.name));
+        let batch = with_findings(c, host.id, batch)?;
         let window_open = policy.def.maintenance_window.as_ref().is_none_or(|w| w.contains(now));
         let action = if in_scope && !batch.is_empty() {
             let (input, _) = assess_input(host, &batch, &load_cve_info(c, &batch)?);
@@ -297,6 +322,7 @@ fn plan_part(c: &mut PgConnection, host: &Host, policy: &Applicable, batch: Vec<
     if seen > 0 {
         return Ok(None); // already handled (or deliberately blocked/rejected/failed): never loop
     }
+    let batch = with_findings(c, host_id, batch)?;
     let cve_info = load_cve_info(c, &batch)?;
     let (input, notes) = assess_input(host, &batch, &cve_info);
     let mut a: Assessment = risk::assess_deterministic(&policy.def, &input);
@@ -352,6 +378,7 @@ pub fn simulate(c: &mut PgConnection, host_id: Uuid, def: &PolicyDef) -> ApiResu
     let host: Host = hosts::table.find(host_id).select(Host::as_select()).first(c).map_err(|_| ApiError::NotFound("host"))?;
     let pending: Vec<HostPackage> = host_packages::table.filter(host_packages::host_id.eq(host_id)).filter(host_packages::candidate.is_not_null()).select(HostPackage::as_select()).load(c)?;
     let batch: Vec<Candidate> = pending.into_iter().filter(|p| def.docker.takes(&p.source)).filter(|p| !def.security_only || p.is_security).filter_map(|p| p.candidate.clone().map(|candidate| Candidate { pkg: p, candidate })).collect();
+    let batch = with_findings(c, host_id, batch)?;
     let info = load_cve_info(c, &batch)?;
     let (input, notes) = assess_input(&host, &batch, &info);
     let mut a = risk::assess_deterministic(def, &input);

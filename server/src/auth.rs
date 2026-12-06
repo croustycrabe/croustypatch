@@ -58,6 +58,7 @@ pub const PERMISSION_CATALOGUE: &[(&str, &[&str])] = &[
     ("enrollment", &["read", "create", "delete"]),
     ("audit", &["read"]),
     ("settings", &["read", "write"]),
+    ("integrations", &["read", "write"]),
     ("users", &["read", "create", "write", "delete"]),
     ("roles", &["read", "create", "write", "delete"]),
     ("docker", &["shell"]),
@@ -72,7 +73,7 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
     BuiltinRole(
         "admin",
         "Operates the platform; cannot manage accounts or roles",
-        &["hosts:*", "groups:*", "policies:*", "tasks:*", "vulnerabilities:*", "waivers:*", "enrollment:*", "settings:*", "audit:read", "dashboard:*", "users:read", "roles:read"],
+        &["hosts:*", "groups:*", "policies:*", "tasks:*", "vulnerabilities:*", "waivers:*", "enrollment:*", "settings:*", "integrations:*", "audit:read", "dashboard:*", "users:read", "roles:read"],
     ),
     BuiltinRole(
         "operator",
