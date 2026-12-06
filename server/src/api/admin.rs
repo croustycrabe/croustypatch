@@ -330,8 +330,8 @@ pub async fn delete_role(state: web::Data<AppState>, user: AuthUser, path: web::
 // ---------------------------------------------------------------------- settings
 
 /// Settings whose value is encrypted at rest and never returned in clear.
-const SECRET_KEYS: &[&str] = &["ai"];
-const KNOWN_KEYS: &[&str] = &["modules", "ai", "connectivity", "agent", "isolation", "security"];
+const SECRET_KEYS: &[&str] = &["ai", "integrations"];
+const KNOWN_KEYS: &[&str] = &["modules", "ai", "connectivity", "agent", "isolation", "security", "integrations"];
 
 pub fn default_setting(key: &str) -> Value {
     match key {
@@ -340,6 +340,7 @@ pub fn default_setting(key: &str) -> Value {
         "connectivity" => json!({ "mode": "connected" }),
         "agent" => json!({ "heartbeat_secs": 60 }),
         "security" => json!({ "require_2fa": false }),
+        "integrations" => json!({ "wazuh": crate::integrations::wazuh::WazuhConfig::default_json() }),
         "isolation" => serde_json::to_value(croustypatch_common::protocol::IsolationSettings::default()).unwrap_or_default(),
         _ => json!({}),
     }
@@ -350,16 +351,31 @@ pub fn load_setting(c: &mut PgConnection, state: &AppState, key: &str) -> ApiRes
     let row: Option<(Value, bool)> = settings::table.find(key).select((settings::value, settings::encrypted)).first(c).optional()?;
     match row {
         None => Ok(default_setting(key)),
-        Some((v, false)) => Ok(if key == "ai" { crate::ai::normalize_setting(&v) } else { v }),
+        Some((v, false)) => Ok(normalize(key, v)),
         Some((v, true)) => {
             let ct = v.get("ct").and_then(|x| x.as_str()).ok_or_else(|| ApiError::internal("malformed encrypted setting"))?;
             let plain = state.master.decrypt_string(ct).map_err(ApiError::internal)?;
-            serde_json::from_str(&plain).map_err(ApiError::internal).map(|v| if key == "ai" { crate::ai::normalize_setting(&v) } else { v })
+            serde_json::from_str(&plain).map_err(ApiError::internal).map(|v| normalize(key, v))
         }
     }
 }
 
+fn normalize(key: &str, v: Value) -> Value {
+    match key {
+        "ai" => crate::ai::normalize_setting(&v),
+        "integrations" => crate::integrations::wazuh::normalize_setting(&v),
+        _ => v,
+    }
+}
+
 fn mask(key: &str, mut v: Value) -> Value {
+    if key == "integrations" {
+        if let Some(o) = v.get_mut("wazuh").and_then(|w| w.as_object_mut()) {
+            let set = o.get("password").and_then(|k| k.as_str()).is_some_and(|k| !k.is_empty());
+            o.insert("password".into(), json!(""));
+            o.insert("password_set".into(), json!(set));
+        }
+    }
     if key == "ai" {
         for p in v.get_mut("profiles").and_then(|p| p.as_array_mut()).into_iter().flatten() {
             if let Some(o) = p.as_object_mut() {
@@ -385,6 +401,10 @@ pub async fn get_settings(state: web::Data<AppState>, user: AuthUser) -> ApiResu
         .db(move |c| {
             let mut m = serde_json::Map::new();
             for k in KNOWN_KEYS {
+                // the Wazuh URL, user and CA belong to those who may read integrations
+                if *k == "integrations" && !user.can("integrations:read") {
+                    continue;
+                }
                 m.insert((*k).into(), mask(k, load_setting(c, &st, k)?));
             }
             Ok(Value::Object(m))
@@ -394,8 +414,8 @@ pub async fn get_settings(state: web::Data<AppState>, user: AuthUser) -> ApiResu
 }
 
 pub async fn put_setting(state: web::Data<AppState>, user: AuthUser, path: web::Path<String>, body: web::Json<Value>) -> ApiResult<HttpResponse> {
-    user.require("settings:write")?;
     let key = path.into_inner();
+    user.require(if key == "integrations" { "integrations:write" } else { "settings:write" })?;
     if !KNOWN_KEYS.contains(&key.as_str()) {
         return Err(ApiError::bad("unknown setting"));
     }
@@ -404,6 +424,10 @@ pub async fn put_setting(state: web::Data<AppState>, user: AuthUser, path: web::
         return Err(ApiError::bad("setting must be a JSON object"));
     }
     validate_setting(&key, &value)?;
+    if key == "integrations" {
+        // the secret may be left empty (kept), the rest must still be consistent
+        crate::integrations::wazuh::validate_setting(&value)?;
+    }
     // Agents carry the isolation rules themselves (a double failure isolates the host without asking the server).
     let push_to_agents = key == "isolation" || key == "connectivity";
     let st = state.clone();
@@ -423,6 +447,16 @@ pub async fn put_setting(state: web::Data<AppState>, user: AuthUser, path: web::
                         p["api_key"] = prev.unwrap_or(json!(""));
                     }
                     p.as_object_mut().map(|o| o.remove("api_key_set"));
+                }
+            }
+            if key == "integrations" {
+                value = crate::integrations::wazuh::normalize_setting(&value);
+                let old = load_setting(c, &st, "integrations")?;
+                if value["wazuh"]["password"].as_str().is_none_or(str::is_empty) {
+                    value["wazuh"]["password"] = old["wazuh"]["password"].clone();
+                }
+                if let Some(o) = value["wazuh"].as_object_mut() {
+                    o.remove("password_set");
                 }
             }
             let encrypted = SECRET_KEYS.contains(&key.as_str());

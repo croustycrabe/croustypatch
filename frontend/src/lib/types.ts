@@ -378,6 +378,8 @@ export interface Settings {
   connectivity: { mode: 'connected' | 'air_gapped' };
   agent: { heartbeat_secs: number };
   security: { require_2fa: boolean };
+  /** Absent when the caller lacks integrations:read. */
+  integrations?: IntegrationsSettings;
   /** What stays reachable while a host is isolated, besides the server. */
   isolation: { keep_ssh: boolean; ssh_port: number; ssh_sources: string[] };
 }
@@ -430,3 +432,32 @@ export interface DockerRegistries {
   /** Offline without a local registry: the Docker features are not available. */
   blocked: boolean; problem: string | null;
 }
+
+// --- 0.11.0 Wazuh integration (agent W)
+/** The password is never returned: `password_set` says one is stored; send it empty to keep it. */
+export interface WazuhSettings { enabled: boolean; indexer_url: string; username: string; password: string; password_set?: boolean; ca_pem: string; verify_tls: boolean; interval_minutes: number }
+export interface IntegrationsSettings { wazuh: WazuhSettings }
+export interface WazuhStatus {
+  enabled: boolean;
+  last_sync_at: string | null;
+  ok: boolean | null;
+  error: string;
+  findings: number;
+  matched_hosts: number;
+  unmatched_agents: { id: string; name: string; findings: number }[];
+}
+export interface WazuhTestResult { ok: boolean; version?: string; agents?: number; error?: string }
+export interface HostFinding {
+  cve_id: string;
+  package: string;
+  installed_version: string;
+  severity: string;
+  cvss: number | null;
+  exploited: boolean;
+  summary: string;
+  source: string;
+  first_seen: string;
+  last_seen: string;
+}
+/** Manual Wazuh agent id of a host (declaration merging with the Host above). */
+export interface Host { wazuh_agent_id?: string | null }

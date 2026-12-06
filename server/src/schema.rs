@@ -101,6 +101,7 @@ diesel::table! {
         modules -> Jsonb,
         metrics -> Jsonb,
         metrics_at -> Nullable<Timestamptz>,
+        wazuh_agent_id -> Nullable<Text>,
     }
 }
 
@@ -403,3 +404,22 @@ diesel::table! {
 
 diesel::joinable!(host_metrics -> hosts (host_id));
 diesel::allow_tables_to_appear_in_same_query!(host_metrics, hosts);
+
+diesel::table! {
+    host_findings (host_id, cve_id, package) {
+        host_id -> Uuid,
+        cve_id -> Text,
+        package -> Text,
+        installed_version -> Text,
+        severity -> Text,
+        cvss -> Nullable<Float8>,
+        summary -> Text,
+        source -> Text,
+        first_seen -> Timestamptz,
+        last_seen -> Timestamptz,
+    }
+}
+
+diesel::joinable!(host_findings -> hosts (host_id));
+diesel::allow_tables_to_appear_in_same_query!(host_findings, hosts);
+diesel::allow_tables_to_appear_in_same_query!(host_findings, vulnerabilities);

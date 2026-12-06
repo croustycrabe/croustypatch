@@ -2,6 +2,7 @@
 import { useEffect, useState } from 'react';
 import { AiProfiles } from '@/components/AiProfiles';
 import { DockerRegistries } from '@/components/DockerRegistries';
+import { WazuhCard } from '@/components/WazuhCard';
 import { Button, Card, Field, LinkButton, Notice, PageHeader, Select, Spinner, Switch, Tag, TextArea, TextInput } from '@/components/ui';
 import { api } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
@@ -81,6 +82,8 @@ function Settings() {
             <Field label={t('settings.agent.heartbeat')}>{(i) => <TextInput id={i} type="number" min={10} max={3600} value={s.agent.heartbeat_secs} disabled={!writable} onChange={(e) => setS({ ...s, agent: { heartbeat_secs: Number(e.target.value) } })} />}</Field>
           </Card>
         </div>
+
+        {can('integrations:read') && <WazuhCard saved={data.data?.integrations?.wazuh} onSaved={data.reload} canWrite={can('integrations:write')} />}
 
         <DockerRegistries mode={data.data?.connectivity.mode} />
       </div>

@@ -10,6 +10,7 @@ mod mcp;
 pub mod agent_dist;
 pub(crate) mod notifications;
 mod docker;
+mod integrations;
 mod docker_registries;
 mod docker_shell;
 mod reports;
@@ -66,6 +67,11 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("/settings", web::get().to(admin::get_settings))
             .route("/settings/{key}", web::put().to(admin::put_setting))
             .route("/ai/test", web::post().to(ai::test))
+            .route("/integrations/wazuh/test", web::post().to(integrations::test))
+            .route("/integrations/wazuh/sync", web::post().to(integrations::sync))
+            .route("/integrations/wazuh/status", web::get().to(integrations::status))
+            .route("/hosts/{id}/findings", web::get().to(integrations::host_findings))
+            .route("/hosts/{id}/wazuh-agent", web::put().to(integrations::set_agent))
             .route("/portal/apps", web::get().to(portal::list))
             .route("/portal/apps", web::post().to(portal::create))
             .route("/portal/apps/{id}", web::put().to(portal::update))

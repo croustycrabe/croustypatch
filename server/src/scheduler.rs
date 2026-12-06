@@ -33,6 +33,9 @@ pub fn spawn(state: web::Data<AppState>) {
                     Err(e) => tracing::warn!(error = ?e, "planner failed"),
                 }
             }
+            // The Wazuh sync can take a while: it runs on its own task, one at a time.
+            let st = state.clone();
+            actix_web::rt::spawn(async move { crate::integrations::wazuh::tick(&st).await });
             for host in state.hub.connected_hosts() {
                 gateway::push_pending(&state, host).await;
             }

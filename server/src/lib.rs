@@ -12,6 +12,7 @@ pub mod engine;
 pub mod error;
 pub mod gateway;
 pub mod icons;
+pub mod integrations;
 pub mod logs;
 pub mod mfa;
 pub mod models;

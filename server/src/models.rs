@@ -78,6 +78,8 @@ pub struct Host {
     /// Latest resource reading (cpu_pct, mem_*, swap_*, load_*, uptime_secs, disks) and when it was taken.
     pub metrics: Value,
     pub metrics_at: Option<Ts>,
+    /// Manual override of the Wazuh agent matching.
+    pub wazuh_agent_id: Option<String>,
 }
 
 #[derive(Queryable, Selectable, Serialize, Clone, Debug)]

@@ -15,7 +15,7 @@ import { UpdateMenu, type Scope } from '@/components/UpdateMenu';
 import { DockerList } from '@/components/DockerList';
 import { HostResources, useSize } from '@/components/Metrics';
 import { Occurrences, safeZone, useWindowText } from '@/components/PatchSchedule';
-import type { Host, HostGroup, HostModules, HostPackage, PatchingExplain, Task } from '@/lib/types';
+import type { Host, HostFinding, HostGroup, HostModules, HostPackage, PatchingExplain, Task, WazuhStatus } from '@/lib/types';
 
 const HOST_MODULES: (keyof HostModules)[] = ['docker', 'helper_script', 'portal', 'portal_updates', 'eco'];
 /** Module name -> what the agent reports in its facts when the host has it. */
@@ -23,7 +23,12 @@ const DETECTED: Partial<Record<keyof HostModules, string>> = { docker: 'docker',
 
 interface Detail { host: Host; group_ids: string[]; packages: HostPackage[]; tasks: Task[] }
 type Draft = { display_name: string; environment: string; criticality: string; asset_type: string; internet_exposed: boolean; has_staging: boolean; ring: number; tags: string; group_ids: string[] };
-type TabId = 'overview' | 'packages' | 'docker' | 'history' | 'settings';
+type TabId = 'overview' | 'packages' | 'docker' | 'findings' | 'history' | 'settings';
+
+/** Severity of a package row, as the packages API gives it (absent on a server that does not send it yet). */
+const sevOf = (p: HostPackage): string | undefined => (p as HostPackage & { severity?: string }).severity;
+const SEV_TONE: Record<string, 'danger' | 'warn' | 'info'> = { critical: 'danger', high: 'danger', medium: 'warn', low: 'info' };
+const SEV_KEY = (s: string) => `finding.sev.${['none', 'low', 'medium', 'high', 'critical'].includes(s) ? s : 'unknown'}` as MessageKey;
 
 const draftOf = (d: Detail): Draft => ({ display_name: d.host.display_name ?? '', environment: d.host.environment, criticality: d.host.criticality, asset_type: d.host.asset_type, internet_exposed: d.host.internet_exposed, has_staging: d.host.has_staging, ring: d.host.ring, tags: d.host.tags.join(', '), group_ids: d.group_ids });
 
@@ -81,9 +86,12 @@ function HostDetail() {
   const detail = useApi<Detail>(id ? `/hosts/${id}` : null, { poll: 8000 });
   const groups = useApi<HostGroup[]>(can('groups:read') ? '/groups' : null);
   const server = useApi<{ version: string }>('/server-info');
+  const findings = useApi<HostFinding[]>(id && can('hosts:read') ? `/hosts/${id}/findings` : null, { poll: 60000 });
+  const wazuh = useApi<WazuhStatus>(can('integrations:read') ? '/integrations/wazuh/status' : null);
+  const [agentId, setAgentId] = useState<string | null>(null);
 
   const initialTab = (params.get('tab') as TabId | null) ?? 'overview';
-  const [tab, setTab] = useState<TabId>(['overview', 'packages', 'docker', 'history', 'settings'].includes(initialTab) ? initialTab : 'overview');
+  const [tab, setTab] = useState<TabId>(['overview', 'packages', 'docker', 'findings', 'history', 'settings'].includes(initialTab) ? initialTab : 'overview');
   const [draft, setDraft] = useState<Draft | null>(null);
   const [dirty, setDirty] = useState(false);
   const [updatesOnly, setUpdatesOnly] = useState(true);
@@ -160,7 +168,7 @@ function HostDetail() {
       {rows.map((p) => (
         <tr key={`${p.source}/${p.name}`}>
           {selectable && <td>{p.candidate && can('tasks:create') && <input type="checkbox" aria-label={p.name} checked={picked.has(p.name)} onChange={(e) => { const n = new Set(picked); if (e.target.checked) n.add(p.name); else n.delete(p.name); setPicked(n); }} style={{ accentColor: 'var(--primary)' }} />}</td>}
-          <td className="strong">{p.name} {p.is_security && <Tag tone="brick">{t('pkg.security')}</Tag>}</td>
+          <td className="strong">{p.name} {p.is_security && <Tag tone="brick">{t('pkg.security')}</Tag>} {p.candidate && sevOf(p) && sevOf(p) !== 'none' && <Tag tone={SEV_TONE[sevOf(p) as string]}>{t(SEV_KEY(sevOf(p) as string))}</Tag>}</td>
           <td>{p.version}</td>
           <td>{p.candidate ?? <span className="muted">—</span>}</td>
           <td className="wrap">{p.cves.length ? <div className="pkgs">{p.cves.map((c) => <Tag key={c}>{c}</Tag>)}</div> : <span className="muted">—</span>}</td>
@@ -209,6 +217,7 @@ function HostDetail() {
         { id: 'overview', label: t('host.tab.overview') },
         { id: 'packages', label: t('host.tab.packages'), count: pending.length || undefined },
         ...(host.modules?.docker ? [{ id: 'docker' as const, label: t('host.tab.docker'), count: packages.filter((p) => p.source === 'docker').length || undefined }] : []),
+        ...((findings.data?.length ?? 0) > 0 ? [{ id: 'findings' as const, label: t('host.tab.findings'), count: findings.data?.length }] : []),
         { id: 'history', label: t('host.tab.history'), count: tasks.length || undefined },
         { id: 'settings', label: t('host.tab.settings') },
       ]} />
@@ -282,6 +291,23 @@ function HostDetail() {
 
       {tab === 'docker' && <DockerList hostId={id} />}
 
+      {tab === 'findings' && (
+        <Card title={t('host.findings.title')} flush>
+          <Table head={[t('host.findings.cve'), t('host.findings.package'), t('host.findings.installed'), t('host.findings.severity'), t('host.findings.cvss'), t('host.findings.seen')]} empty={(findings.data ?? []).length === 0 && <Empty>{t('host.findings.none')}</Empty>}>
+            {(findings.data ?? []).map((f) => (
+              <tr key={`${f.cve_id}/${f.package}`} title={f.summary}>
+                <td className="strong">{f.cve_id} {f.exploited && <Tag tone="brick">{t('host.findings.exploited')}</Tag>}</td>
+                <td>{f.package}</td>
+                <td>{f.installed_version || '—'}</td>
+                <td><Tag tone={SEV_TONE[f.severity]}>{t(SEV_KEY(f.severity))}</Tag></td>
+                <td>{f.cvss ?? '—'}</td>
+                <td className="nowrap">{ago(f.last_seen)}</td>
+              </tr>
+            ))}
+          </Table>
+        </Card>
+      )}
+
       {tab === 'history' && (
         <Table head={[t('tasks.col.task'), t('common.status'), t('tasks.col.packages'), t('tasks.col.by'), t('tasks.col.when')]} empty={tasks.length === 0 && <Empty>{t('tasks.none')}</Empty>}>
           {tasks.map((k) => (
@@ -316,6 +342,15 @@ function HostDetail() {
             })}
           </div>
         </Card>
+        {(wazuh.data?.enabled || host.wazuh_agent_id) && (
+          <Card title={t('host.wazuh')}>
+            <p className="muted" style={{ marginBottom: 16 }}>{t('host.wazuh.hint')}</p>
+            <form className="row" onSubmit={(e) => { e.preventDefault(); void act.run(async () => { await api('PUT', `/hosts/${id}/wazuh-agent`, { agent_id: (agentId ?? host.wazuh_agent_id ?? '').trim() || null }); setAgentId(null); toast.success(t('common.saved')); detail.reload(); }); }}>
+              <Field label={t('host.wazuh.id')}>{(i) => <TextInput id={i} value={agentId ?? host.wazuh_agent_id ?? ''} maxLength={100} placeholder="007" disabled={!canWrite} onChange={(e) => setAgentId(e.target.value)} />}</Field>
+              {canWrite && <Button variant="primary" type="submit" disabled={agentId === null || act.pending}>{t('common.save')}</Button>}
+            </form>
+          </Card>
+        )}
         <Card title={t('host.section.attributes')}>
           <p className="muted" style={{ marginBottom: 16 }}>{t('host.section.attributes.sub')}</p>
           <form className="form-grid" onSubmit={(e) => { e.preventDefault(); void save(); }}>
