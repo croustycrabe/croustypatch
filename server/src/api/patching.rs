@@ -301,6 +301,11 @@ pub struct NewTasks {
     /// that registry into the compose file, so the container keeps using it. Empty: the image's own registry.
     #[serde(default)]
     registry_id: Option<String>,
+    /// Docker advisor: pin a floating tag (`latest` or none) to the version tag that has the same digest, which the
+    /// agent reported in `meta.pin`. Scope docker and `docker:<container>` packages; not with `to_latest`. Refused (409)
+    /// for a container without `meta.pin`; no major check, since the image does not change.
+    #[serde(default)]
+    pin: bool,
 }
 
 /// Which pending updates a manual request takes. System updates and container images are separate tasks whatever
@@ -360,9 +365,12 @@ pub async fn create_tasks(state: web::Data<AppState>, user: AuthUser, body: web:
             })
             .await?;
     }
-    if b.to_latest {
+    if b.pin && b.to_latest {
+        return Err(ApiError::bad("pin and to_latest are two different requests"));
+    }
+    if b.to_latest || b.pin {
         if b.scope != UpdateScope::Docker || b.packages.is_empty() || b.packages.iter().any(|p| !p.starts_with("docker:")) {
-            return Err(ApiError::bad("a new version is applied to named containers: scope docker and packages docker:<container>"));
+            return Err(ApiError::bad("a new version (or a pinned tag) is applied to named containers: scope docker and packages docker:<container>"));
         }
         return create_retag_tasks(&state, user, b).await;
     }
@@ -482,10 +490,32 @@ async fn create_retag_tasks(state: &web::Data<AppState>, user: AuthUser, b: NewT
                         return Err(ApiError::Conflict(format!("{} has none of these containers", host.hostname)));
                     }
                     let mut retag = serde_json::Map::new();
+                    let mut pinned = serde_json::Map::new();
                     let mut batch = vec![];
                     for p in pkgs {
                         let name = p.name.trim_start_matches("docker:").to_string();
                         let (image, latest) = (p.meta.get("image").and_then(|v| v.as_str()).map(str::to_owned), p.meta.get("latest").cloned());
+                        if b.pin {
+                            // the agent found a version tag with the running image's digest: the same image, named exactly
+                            let (Some(image), Some(tag)) = (image, crate::docker_advice::pin_tag(&p.meta).map(str::to_owned)) else {
+                                return Err(ApiError::Conflict(format!("{name}: the agent found no version tag with the digest of the running image: nothing to pin")));
+                            };
+                            if let Some(reason) = p.meta.pointer("/latest/apply/reason").and_then(|r| r.as_str()).filter(|_| p.meta.pointer("/latest/apply/mode").and_then(|m| m.as_str()) == Some("manual")) {
+                                return Err(ApiError::Conflict(format!("{name}: the compose file has to be changed by hand: {reason}")));
+                            }
+                            if !crate::docker_migration::valid_image(&image) {
+                                return Err(ApiError::Conflict(format!("{name}: the image reference cannot be pinned automatically")));
+                            }
+                            let new_ref = crate::docker_migration::with_tag(&image, &tag);
+                            let new_ref = match &registry {
+                                Some(r) => crate::docker_registry::image_on(r, &new_ref).ok_or_else(|| ApiError::Conflict(format!("{name}: {image} cannot be taken from {}", r.name)))?,
+                                None => new_ref,
+                            };
+                            retag.insert(p.name.clone(), json!(new_ref));
+                            pinned.insert(p.name.clone(), json!(tag));
+                            batch.push(planner::Candidate { candidate: new_ref, pkg: p });
+                            continue;
+                        }
                         let Some((image, latest)) = image.zip(latest.filter(|l| l.get("tag").is_some_and(|t| t.is_string()))) else {
                             return Err(ApiError::Conflict(format!("{name}: no newer version is known for this container")));
                         };
@@ -523,12 +553,15 @@ async fn create_retag_tasks(state: &web::Data<AppState>, user: AuthUser, b: NewT
                             tasks::packages.eq(planner::packages_json(&batch)),
                             tasks::exec.eq(Some(exec)),
                             tasks::requested_by.eq(&user.username),
-                            tasks::message.eq(format!("new container version applied by {}", user.username)),
+                            tasks::message.eq(if b.pin { format!("floating tag pinned by {}", user.username) } else { format!("new container version applied by {}", user.username) }),
                         ))
                         .returning(tasks::id)
                         .get_result(c)?;
                     diesel::insert_into(task_events::table).values((task_events::task_id.eq(id), task_events::status.eq("queued"), task_events::message.eq(format!("requested by {}", user.username)))).execute(c)?;
-                    audit::record(c, Event::new(&user.username, "task.patch_requested").target("task", &id.to_string()).host(host_id).details(json!({"packages": batch.len(), "kind": "docker", "scope": "docker", "retag": retag, "allow_major": b.allow_major, "registry": registry.as_ref().map(|r| r.name.clone())})).ip(&user.ip))?;
+                    audit::record(c, Event::new(&user.username, "task.patch_requested").target("task", &id.to_string()).host(host_id).details(json!({"packages": batch.len(), "kind": "docker", "scope": "docker", "retag": retag, "allow_major": b.allow_major, "pin": b.pin, "registry": registry.as_ref().map(|r| r.name.clone())})).ip(&user.ip))?;
+                    if b.pin {
+                        audit::record(c, Event::new(&user.username, "docker.pin_requested").target("task", &id.to_string()).host(host_id).details(json!({ "containers": pinned, "retag": retag, "registry": registry.as_ref().map(|r| r.name.clone()) })).ip(&user.ip))?;
+                    }
                     Ok(id)
                 });
                 created.push(r.map(|id| (host_id, id)));

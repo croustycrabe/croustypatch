@@ -27,20 +27,23 @@ pub enum UseCase {
     ContextValidation,
     /// Docker upgrade migration plan (and future Docker suggestions): wants a stronger model.
     DockerUpgrade,
+    /// Advice on one container's configuration (facts only, never env values): same tier as the upgrade plan.
+    DockerAdvice,
 }
 
 impl UseCase {
-    pub const ALL: [UseCase; 2] = [UseCase::ContextValidation, UseCase::DockerUpgrade];
+    pub const ALL: [UseCase; 3] = [UseCase::ContextValidation, UseCase::DockerUpgrade, UseCase::DockerAdvice];
     pub fn key(self) -> &'static str {
         match self {
             UseCase::ContextValidation => "context_validation",
             UseCase::DockerUpgrade => "docker_upgrade",
+            UseCase::DockerAdvice => "docker_advice",
         }
     }
     fn tier(self) -> &'static str {
         match self {
             UseCase::ContextValidation => "simple",
-            UseCase::DockerUpgrade => "complex",
+            UseCase::DockerUpgrade | UseCase::DockerAdvice => "complex",
         }
     }
 }
@@ -65,7 +68,7 @@ pub fn normalize_setting(v: &Value) -> Value {
         if let Some(t) = v.get("timeout_secs").and_then(|x| x.as_u64()) {
             p["timeout_secs"] = json!(t);
         }
-        return json!({ "profiles": [p], "use": { "context_validation": "default", "docker_upgrade": "default" } });
+        return json!({ "profiles": [p], "use": { "context_validation": "default", "docker_upgrade": "default", "docker_advice": "default" } });
     }
     let profiles: Vec<Value> = v["profiles"]
         .as_array()
@@ -305,7 +308,7 @@ mod tests {
         let legacy = json!({ "enabled": true, "provider": "openai_compatible", "base_url": "http://x/v1", "model": "qwen", "api_key": "sek", "timeout_secs": 30 });
         let n = normalize_setting(&legacy);
         assert_eq!(n["profiles"].as_array().unwrap().len(), 1);
-        assert_eq!(n["use"], json!({ "context_validation": "default", "docker_upgrade": "default" }));
+        assert_eq!(n["use"], json!({ "context_validation": "default", "docker_upgrade": "default", "docker_advice": "default" }));
         for uc in UseCase::ALL {
             let c = AiConfig::for_use(&legacy, uc).expect("legacy config still works");
             assert_eq!((c.base_url.as_str(), c.model.as_str(), c.api_key.as_str(), c.timeout_secs), ("http://x/v1", "qwen", "sek", 30));
@@ -334,6 +337,9 @@ mod tests {
         let id = |s: &Value, uc| AiConfig::resolve_profile(s, uc).map(|p| p["id"].as_str().unwrap().to_string());
         assert_eq!(id(&s, UseCase::ContextValidation).as_deref(), Some("cheap"));
         assert_eq!(id(&s, UseCase::DockerUpgrade).as_deref(), Some("big"));
+        assert_eq!(id(&s, UseCase::DockerAdvice).as_deref(), Some("big"), "resolves like the upgrade plan: complex tier first");
+        let advice_off = json!({ "profiles": s["profiles"], "use": { "docker_advice": "off" } });
+        assert_eq!(id(&advice_off, UseCase::DockerAdvice), None, "mapped to a switched-off profile: no AI for it");
         // explicit mapping wins over the tier
         let mapped = json!({ "profiles": s["profiles"], "use": { "context_validation": "big" } });
         assert_eq!(id(&mapped, UseCase::ContextValidation).as_deref(), Some("big"));

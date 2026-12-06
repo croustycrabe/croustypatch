@@ -6,6 +6,7 @@ pub mod auth;
 pub mod config;
 pub mod crypto;
 pub mod db;
+pub mod docker_advice;
 pub mod docker_migration;
 pub mod docker_registry;
 pub mod engine;

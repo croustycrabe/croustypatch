@@ -423,3 +423,15 @@ diesel::table! {
 diesel::joinable!(host_findings -> hosts (host_id));
 diesel::allow_tables_to_appear_in_same_query!(host_findings, hosts);
 diesel::allow_tables_to_appear_in_same_query!(host_findings, vulnerabilities);
+
+diesel::table! {
+    docker_ai_review (host_id, container) {
+        host_id -> Uuid,
+        container -> Text,
+        review -> Jsonb,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::joinable!(docker_ai_review -> hosts (host_id));
+diesel::allow_tables_to_appear_in_same_query!(docker_ai_review, hosts);

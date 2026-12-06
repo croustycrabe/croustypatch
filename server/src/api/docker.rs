@@ -1,6 +1,7 @@
 //! Docker menu: every container of every host (those whose Docker module is on), and whether a newer image exists.
 //! CroustyPatch only updates images: it never starts, stops or removes containers.
 use crate::auth::AuthUser;
+use crate::docker_advice as advice;
 use crate::error::ApiResult;
 use crate::planner::OPEN;
 use crate::schema::{host_packages, hosts, tasks};
@@ -86,6 +87,12 @@ pub async fn list(state: web::Data<AppState>, user: AuthUser, q: web::Query<Dock
                             // whether the agent can apply it, and by changing which file (agents 0.7.4 and later)
                             "apply": l.get("apply").filter(|a| a.get("mode").is_some_and(|m| m == "file" || m == "manual")),
                         })),
+                        // the agent's configuration facts (null for older agents), the advisor's counts, and whether the update
+                        // needs the migration console or is a plain version change (see docker_advice)
+                        "facts": meta.get("facts").filter(|f| f.as_object().is_some_and(|o| !o.is_empty())).cloned(),
+                        "advice_count": advice::counts(&advice::advise(&meta, &image)),
+                        "update_kind": advice::update_kind(&meta, &image),
+                        "pin": meta.get("pin").filter(|p| p.get("tag").is_some_and(|t| t.is_string())).cloned(),
                         "project": meta.get("project").cloned().unwrap_or(Value::Null), "service": meta.get("service").cloned().unwrap_or(Value::Null),
                         "state": meta.get("state").cloned().unwrap_or(Value::Null), "health": meta.get("health").cloned().unwrap_or(Value::Null), "started_at": meta.get("started_at").cloned().unwrap_or(Value::Null),
                         "open_task": busy.get(&(host_id, name.clone())).map(|(id, st)| json!({ "id": id, "status": st })),

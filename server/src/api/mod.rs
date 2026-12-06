@@ -10,6 +10,7 @@ mod mcp;
 pub mod agent_dist;
 pub(crate) mod notifications;
 mod docker;
+mod docker_advice;
 mod integrations;
 mod docker_registries;
 mod docker_shell;
@@ -119,6 +120,8 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("/docker/migration", web::get().to(docker_shell::migration))
             .route("/docker/shell", web::post().to(docker_shell::run))
             .route("/docker/migration-plan", web::post().to(docker_shell::plan))
+            .route("/docker/{host_id}/{container}/advice", web::get().to(docker_advice::get))
+            .route("/docker/{host_id}/{container}/advice/ai", web::post().to(docker_advice::ask_ai))
             .route("/docker/registries", web::get().to(docker_registries::list))
             .route("/docker/registries", web::put().to(docker_registries::put))
             .route("/packages", web::get().to(packages::list_packages))
