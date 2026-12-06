@@ -44,6 +44,26 @@ pub fn perms_allow(perms: &[String], need: &str) -> bool {
     perms.iter().any(|p| pattern_allows(p, need))
 }
 
+/// Every permission the server checks, as (resource, actions). The Roles page renders its matrix
+/// from this (GET /api/v1/roles/permissions); `tests/http_roles.rs` fails when a permission literal
+/// in the sources is missing here, so the UI and the server cannot drift. Add new permissions here.
+pub const PERMISSION_CATALOGUE: &[(&str, &[&str])] = &[
+    ("dashboard", &["read"]),
+    ("hosts", &["read", "write", "delete"]),
+    ("groups", &["read", "create", "write", "delete"]),
+    ("policies", &["read", "create", "write", "delete"]),
+    ("tasks", &["read", "create", "write"]),
+    ("vulnerabilities", &["read", "write"]),
+    ("waivers", &["read", "create", "approve_ciso", "approve_business"]),
+    ("enrollment", &["read", "create", "delete"]),
+    ("audit", &["read"]),
+    ("settings", &["read", "write"]),
+    ("users", &["read", "create", "write", "delete"]),
+    ("roles", &["read", "create", "write", "delete"]),
+    ("docker", &["shell"]),
+    ("portal", &["commands"]),
+];
+
 /// (name, description, permissions)
 pub struct BuiltinRole(pub &'static str, pub &'static str, pub &'static [&'static str]);
 

@@ -151,6 +151,13 @@ pub async fn list_roles(state: web::Data<AppState>, user: AuthUser) -> ApiResult
     Ok(HttpResponse::Ok().json(rows))
 }
 
+/// The permission catalogue: every resource and the actions the server really checks.
+pub async fn role_permissions(user: AuthUser) -> ApiResult<HttpResponse> {
+    user.require("roles:read")?;
+    let resources: Vec<Value> = crate::auth::PERMISSION_CATALOGUE.iter().map(|(r, a)| json!({"resource": r, "actions": a})).collect();
+    Ok(HttpResponse::Ok().json(json!({"resources": resources})))
+}
+
 #[derive(Deserialize)]
 pub struct RoleBody {
     name: String,
@@ -229,6 +236,10 @@ pub async fn delete_role(state: web::Data<AppState>, user: AuthUser, path: web::
             let builtin: bool = roles::table.find(id).select(roles::builtin).first(c).map_err(|_| ApiError::NotFound("role"))?;
             if builtin {
                 return Err(ApiError::bad("built-in roles cannot be deleted"));
+            }
+            let assigned: i64 = users::table.filter(users::role_id.eq(id)).count().get_result(c)?;
+            if assigned > 0 {
+                return Err(ApiError::bad(format!("this role is assigned to {assigned} user(s): move them to another role first")));
             }
             diesel::delete(roles::table.find(id)).execute(c)?;
             audit::record(c, Event::new(&user.username, "role.deleted").target("role", &id.to_string()).ip(&user.ip))

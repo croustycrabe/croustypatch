@@ -326,6 +326,19 @@ export interface Role {
   description: string;
   permissions: string[];
   builtin: boolean;
+  /** Machine-group scope (set by the server); absent on older servers. */
+  all_groups?: boolean;
+  group_access?: GroupAccess[];
+}
+
+export interface GroupAccess {
+  group_id: string;
+  access: 'read' | 'write';
+}
+
+/** GET /roles/permissions: every resource and the actions the server checks. */
+export interface PermissionCatalogue {
+  resources: { resource: string; actions: string[] }[];
 }
 
 export interface Modules {
