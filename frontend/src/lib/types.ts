@@ -93,6 +93,7 @@ export interface HostPackage {
   candidate: string | null;
   is_security: boolean;
   cves: string[];
+  severity?: Severity;
 }
 
 export interface HostGroup {
@@ -389,6 +390,7 @@ export interface PackageRow {
   outdated: number;
   security: boolean;
   latest: string | null;
+  severity: Severity;
 }
 
 export interface PackageHost {
@@ -398,6 +400,7 @@ export interface PackageHost {
   candidate: string | null;
   is_security: boolean;
   cves: string[];
+  severity: Severity;
 }
 
 
@@ -430,3 +433,7 @@ export interface DockerRegistries {
   /** Offline without a local registry: the Docker features are not available. */
   blocked: boolean; problem: string | null;
 }
+
+// ---- 0.11.0 built-in severity (agent C) ----
+/** Severity of a pending package update, lowercase as served by the API. */
+export type Severity = 'none' | 'low' | 'medium' | 'high' | 'critical';

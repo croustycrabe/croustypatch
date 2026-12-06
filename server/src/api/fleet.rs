@@ -1,6 +1,7 @@
 use super::{name_ok, one_of};
 use crate::audit::{self, Event};
 use crate::auth::AuthUser;
+use crate::engine::severity::{self, Severity};
 use crate::error::{ApiError, ApiResult};
 use crate::gateway::{self, token_hash};
 use crate::models::{EnrollmentToken, Host, HostGroup, HostPackage, Task};
@@ -90,6 +91,17 @@ pub async fn get_host(state: web::Data<AppState>, user: AuthUser, path: web::Pat
             user.check_host(c, id, false)?;
             let host: Host = hosts::table.find(id).select(Host::as_select()).first(c).map_err(|_| ApiError::NotFound("host"))?;
             let packages: Vec<HostPackage> = host_packages::table.filter(host_packages::host_id.eq(id)).order((host_packages::candidate.is_null().asc(), host_packages::is_security.desc(), host_packages::name.asc())).select(HostPackage::as_select()).load(c)?;
+            // each row carries its built-in `severity` (a package with no pending update is "none")
+            let facts = severity::load_facts(c, packages.iter().filter(|p| p.candidate.is_some()).flat_map(|p| severity::cve_ids(&p.cves).into_iter().map(str::to_owned)).collect())?;
+            let packages: Vec<serde_json::Value> = packages
+                .iter()
+                .map(|p| {
+                    let sev = if p.candidate.is_some() { severity::row_severity(p.is_security, &p.cves, &facts, &[]) } else { Severity::None };
+                    let mut v = serde_json::to_value(p).unwrap_or_default();
+                    v["severity"] = json!(sev);
+                    v
+                })
+                .collect();
             let group_ids: Vec<Uuid> = host_group_members::table.filter(host_group_members::host_id.eq(id)).select(host_group_members::group_id).load::<Uuid>(c)?.into_iter().filter(|g| user.group_visible(*g)).collect();
             let recent: Vec<Task> = tasks::table.filter(tasks::host_id.eq(id)).order(tasks::created_at.desc()).limit(30).select(Task::as_select()).load(c)?;
             Ok(json!({ "host": host, "group_ids": group_ids, "packages": packages, "tasks": recent }))

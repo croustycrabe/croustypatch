@@ -196,7 +196,7 @@ function WidgetBody({ id, d }: { id: string; d: Dashboard }) {
     case 'vulns':
       return (
         <div className="grid grid--stats">
-          <StatCard value={d.vulnerabilities.critical_cves_unpatched} label={t('w.vulns.critical')} alert={d.vulnerabilities.critical_cves_unpatched > 0} href="/vulnerabilities" />
+          <StatCard value={d.vulnerabilities.critical_cves_unpatched} label={t('w.vulns.critical')} alert={d.vulnerabilities.critical_cves_unpatched > 0} href="/packages?updates=1" />
           <StatCard value={d.vulnerabilities.hosts_with_security_updates} label={t('w.vulns.hosts')} />
         </div>
       );
@@ -274,7 +274,7 @@ function Dashboard() {
     ? [
         { n: d.tasks.awaiting_approval, label: t('attn.approvals'), href: '/tasks?filter=approval', warn: true },
         { n: d.fleet.by_status.quarantined ?? 0, label: t('attn.quarantined'), href: '/hosts?status=quarantined', warn: false },
-        { n: d.vulnerabilities.critical_cves_unpatched, label: t('attn.critical'), href: '/vulnerabilities', warn: false },
+        { n: d.vulnerabilities.critical_cves_unpatched, label: t('attn.critical'), href: '/packages?updates=1', warn: false },
         { n: d.tasks.waivers_pending, label: t('attn.waivers'), href: '/waivers', warn: true },
         { n: d.fleet.reboot_required, label: t('attn.reboot'), href: '/hosts?reboot=1', warn: true },
       ].filter((a) => a.n > 0)
