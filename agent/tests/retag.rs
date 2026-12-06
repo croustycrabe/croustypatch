@@ -57,7 +57,9 @@ fn references_are_split_and_checked() {
     assert!(check_refs(SERVER_OLD, "ghcr.io/immich-app/immich-server@sha256:abcd").is_err(), "a digest is not a tag");
     assert!(check_refs(SERVER_OLD, "ghcr.io/immich-app/immich-server:v3.4.1; rm -rf /").is_err());
     assert!(check_refs(SERVER_OLD, "ghcr.io/immich-app/immich-server").is_err());
-    assert!(check_refs("nginx", "nginx:1.28").is_err(), "the running reference needs a tag too");
+    assert!(check_refs("nginx", "nginx:1.28").is_ok(), "an untagged running image is `latest`: pinning writes its version tag");
+    assert!(check_refs("nginx", "nginx:latest").unwrap_err().contains("runs already"));
+    assert!(check_refs("nginx", "other:1.28").is_err());
 }
 
 #[test]
@@ -259,4 +261,15 @@ fn databases_are_recognised_by_their_repository_not_their_tag() {
     for other in ["nginx:1.27", "ghcr.io/immich-app/immich-server:v3.3.1", "grafana/grafana:10.4", "redis:7", "dpage/pgadmin4:9.18", "postgrest/postgrest:v14.18", "valkey/valkey:8-bookworm", "traefik:v3.1"] {
         assert!(!is_database_image(other), "{other}");
     }
+}
+
+#[test]
+fn pinning_a_floating_image_replaces_an_untagged_or_latest_line() {
+    let untagged = "services:\n  web:\n    image: nginx\n    ports: [\"80:80\"]\n";
+    let (o, text) = one(untagged, "web", "nginx", "nginx:1.27.3").unwrap();
+    assert_eq!(o, Outcome::Changed { path: "/stack/compose.yaml".into() });
+    assert_eq!(changed_lines(untagged, &text), vec![("    image: nginx".to_string(), "    image: nginx:1.27.3".to_string())]);
+    let latest = "services:\n  web:\n    image: nginx:latest\n";
+    let (_, text) = one(latest, "web", "nginx:latest", "nginx:1.27.3").unwrap();
+    assert!(text.contains("image: nginx:1.27.3"));
 }

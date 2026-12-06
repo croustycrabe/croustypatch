@@ -18,12 +18,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   risk assessment; manual agent override and unmatched-agent list. Tested against a mock indexer only. See `docs/wazuh.md`.
 - **Built-in severity** (none/low/medium/high/critical) on every pending package, from the security flag, known CVEs
   and Wazuh findings, using the same thresholds as the planner. Works without any EDR.
+- **Docker advisor**: every container gets deterministic checks (floating `latest`/untagged image, no persistent storage
+  for a stateful image, no restart policy or healthcheck, privileged, `docker.sock`, host network, public database port,
+  root user, inline secrets) with copy-paste compose snippets, and an optional AI review (complex-tier profile; it sees
+  facts only, never env values, host paths or names). One safe fix is applied for you: **pin** a floating tag to the
+  version tag with the same digest. Needs agents 0.11.0 (they report `meta.facts` and `meta.pin`).
+- A plain version bump no longer goes through the migration console: only stateful database majors do (the console stays
+  under "Advanced" for super_admin).
 
 ### Removed
 - The **Vulnerabilities** page and menu (the data, API, waivers and planner inputs stay). `/vulnerabilities` redirects.
 
 ### Migrations
-- 000020 (TOTP columns on users), 000021 (role group scope), 000022 (host findings, hosts.wazuh_agent_id). All additive.
+- 000020 (TOTP columns on users), 000021 (role group scope), 000022 (host findings, hosts.wazuh_agent_id), 000023 (Docker AI reviews). All additive.
 
 ## [0.10.3]
 
