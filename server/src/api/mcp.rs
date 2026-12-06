@@ -168,13 +168,16 @@ impl From<ApiError> for CallError {
     }
 }
 
-fn find_host(c: &mut PgConnection, key: &str) -> ApiResult<Host> {
+/// A host by id, hostname or display name, if the token's user may see it (`write`: may change it).
+fn find_host(c: &mut PgConnection, user: &AuthUser, key: &str, write: bool) -> ApiResult<Host> {
     let q = hosts::table.select(Host::as_select());
-    let found = match key.parse::<Uuid>() {
+    let found: Option<Host> = match key.parse::<Uuid>() {
         Ok(id) => q.filter(hosts::id.eq(id)).first(c).optional()?,
         Err(_) => q.filter(hosts::hostname.eq(key).or(hosts::display_name.eq(key))).first(c).optional()?,
     };
-    found.ok_or(ApiError::NotFound("host"))
+    let host = found.ok_or(ApiError::NotFound("host"))?;
+    user.check_host(c, host.id, write)?;
+    Ok(host)
 }
 
 async fn call(state: &web::Data<AppState>, user: &AuthUser, name: &str, args: Value) -> Result<Value, CallError> {
@@ -182,23 +185,36 @@ async fn call(state: &web::Data<AppState>, user: &AuthUser, name: &str, args: Va
     match name {
         "fleet_summary" => {
             user.require("hosts:read")?;
+            let u = user.clone();
             Ok(state
-                .db(|c| {
-                    let by_status: Vec<(String, i64)> = hosts::table.group_by(hosts::status).select((hosts::status, diesel::dsl::count_star())).load(c)?;
-                    let pending: i64 = host_packages::table.filter(host_packages::candidate.is_not_null()).count().get_result(c)?;
-                    let security: i64 = host_packages::table.filter(host_packages::candidate.is_not_null()).filter(host_packages::is_security.eq(true)).count().get_result(c)?;
-                    let approvals: i64 = tasks::table.filter(tasks::status.eq("pending_approval")).count().get_result(c)?;
-                    let reboot: i64 = hosts::table.filter(hosts::reboot_required.eq(true)).count().get_result(c)?;
-                    Ok(json!({ "hosts_by_status": by_status.into_iter().collect::<std::collections::HashMap<_, _>>(), "pending_updates": pending, "security_updates": security, "tasks_awaiting_approval": approvals, "hosts_needing_reboot": reboot }))
+                .db(move |c| {
+                    let vis = u.host_ids(c, false)?;
+                    let rows: Vec<(Uuid, String, bool)> = hosts::table.select((hosts::id, hosts::status, hosts::reboot_required)).load::<(Uuid, String, bool)>(c)?.into_iter().filter(|r| vis.as_ref().is_none_or(|v| v.contains(&r.0))).collect();
+                    let mut by_status: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+                    for r in &rows {
+                        *by_status.entry(r.1.clone()).or_default() += 1;
+                    }
+                    let mut pq = host_packages::table.filter(host_packages::candidate.is_not_null()).into_boxed();
+                    let mut aq = tasks::table.filter(tasks::status.eq("pending_approval")).into_boxed();
+                    if let Some(v) = &vis {
+                        pq = pq.filter(host_packages::host_id.eq_any(v.clone()));
+                        aq = aq.filter(tasks::host_id.eq_any(v.clone()));
+                    }
+                    let pending: Vec<bool> = pq.select(host_packages::is_security).load(c)?;
+                    let approvals: i64 = aq.count().get_result(c)?;
+                    let reboot = rows.iter().filter(|r| r.2).count();
+                    Ok(json!({ "hosts_by_status": by_status, "pending_updates": pending.len(), "security_updates": pending.iter().filter(|s| **s).count(), "tasks_awaiting_approval": approvals, "hosts_needing_reboot": reboot }))
                 })
                 .await?)
         }
         "list_hosts" => {
             user.require("hosts:read")?;
             let (status, search) = (s("status"), s("search").map(|x| x.to_lowercase()));
+            let u = user.clone();
             Ok(state
                 .db(move |c| {
-                    let hs: Vec<Host> = hosts::table.select(Host::as_select()).order(hosts::hostname.asc()).load(c)?;
+                    let vis = u.host_set(c, false)?;
+                    let hs: Vec<Host> = hosts::table.select(Host::as_select()).order(hosts::hostname.asc()).load::<Host>(c)?.into_iter().filter(|h| vis.as_ref().is_none_or(|v| v.contains(&h.id))).collect();
                     let counts: Vec<(Uuid, bool)> = host_packages::table.filter(host_packages::candidate.is_not_null()).select((host_packages::host_id, host_packages::is_security)).load(c)?;
                     Ok(json!(hs
                         .into_iter()
@@ -215,9 +231,10 @@ async fn call(state: &web::Data<AppState>, user: &AuthUser, name: &str, args: Va
         "get_host" => {
             user.require("hosts:read")?;
             let key = s("host").ok_or(ApiError::bad("host is required"))?;
+            let u = user.clone();
             Ok(state
                 .db(move |c| {
-                    let h = find_host(c, &key)?;
+                    let h = find_host(c, &u, &key, false)?;
                     let pkgs: Vec<HostPackage> = host_packages::table.filter(host_packages::host_id.eq(h.id)).filter(host_packages::candidate.is_not_null()).order(host_packages::name.asc()).select(HostPackage::as_select()).load(c)?;
                     let recent: Vec<Task> = tasks::table.filter(tasks::host_id.eq(h.id)).order(tasks::created_at.desc()).limit(10).select(Task::as_select()).load(c)?;
                     Ok(json!({
@@ -232,9 +249,13 @@ async fn call(state: &web::Data<AppState>, user: &AuthUser, name: &str, args: Va
             user.require("tasks:read")?;
             let status = s("status");
             let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(20).clamp(1, 100);
+            let u = user.clone();
             Ok(state
                 .db(move |c| {
                     let mut q = tasks::table.inner_join(hosts::table).order(tasks::created_at.desc()).limit(limit).into_boxed();
+                    if let Some(ids) = u.host_ids(c, false)? {
+                        q = q.filter(tasks::host_id.eq_any(ids));
+                    }
                     if let Some(st) = status {
                         q = q.filter(tasks::status.eq(st));
                     }
@@ -246,8 +267,10 @@ async fn call(state: &web::Data<AppState>, user: &AuthUser, name: &str, args: Va
         "get_task" => {
             user.require("tasks:read")?;
             let id: Uuid = s("task_id").and_then(|x| x.parse().ok()).ok_or(ApiError::bad("task_id must be a task id"))?;
+            let u = user.clone();
             Ok(state
                 .db(move |c| {
+                    u.check_task(c, id, false)?;
                     let (t, h): (Task, String) = tasks::table.inner_join(hosts::table).filter(tasks::id.eq(id)).select((Task::as_select(), hosts::hostname)).first(c).map_err(|_| ApiError::NotFound("task"))?;
                     Ok(json!({ "id": t.id, "host": h, "kind": t.kind, "status": t.status, "message": t.message, "packages": t.packages, "decision": t.decision, "requested_by": t.requested_by, "approved_by": t.approved_by, "log_tail": t.result.as_ref().and_then(|r| r.get("log_tail")).cloned(), "created_at": t.created_at, "finished_at": t.finished_at }))
                 })
@@ -266,10 +289,11 @@ async fn call(state: &web::Data<AppState>, user: &AuthUser, name: &str, args: Va
             }
             let actor = format!("mcp:{}", user.username);
             let ip = user.ip.clone();
+            let u = user.clone();
             Ok(state
                 .db(move |c| {
                     c.transaction(|c| {
-                        let h = find_host(c, &key)?;
+                        let h = find_host(c, &u, &key, true)?;
                         if matches!(h.status.as_str(), "pending" | "quarantined") {
                             return Err(ApiError::Conflict(format!("{} is {}", h.hostname, h.status)));
                         }

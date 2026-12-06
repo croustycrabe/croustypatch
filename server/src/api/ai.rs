@@ -36,9 +36,10 @@ pub async fn test(state: web::Data<AppState>, user: AuthUser) -> ApiResult<HttpR
 pub async fn review_task(state: web::Data<AppState>, user: AuthUser, path: web::Path<Uuid>) -> ApiResult<HttpResponse> {
     user.require("tasks:read")?;
     let id = path.into_inner();
-    let cfg = config(&state).await?;
+    let u = user.clone();
     let (task, host): (Task, Host) = state
         .db(move |c| {
+            u.check_task(c, id, false)?;
             let t: Task = tasks::table.find(id).select(Task::as_select()).first(c).map_err(|_| ApiError::NotFound("task"))?;
             let h: Host = hosts::table.find(t.host_id).select(Host::as_select()).first(c)?;
             Ok((t, h))
@@ -47,6 +48,7 @@ pub async fn review_task(state: web::Data<AppState>, user: AuthUser, path: web::
     if !matches!(task.kind.as_str(), "patch" | "docker") {
         return Err(ApiError::bad("only patch tasks can be reviewed"));
     }
+    let cfg = config(&state).await?;
     let baseline = task.decision.as_ref().and_then(|d| d.get("assessment")).cloned().unwrap_or(Value::Null);
     let ctx = json!({
         "machine": { "os": host.distro, "type": host.asset_type, "environment": host.environment, "criticality": host.criticality, "exposed_to_internet": host.internet_exposed, "has_staging_copy": host.has_staging, "tags": host.tags },

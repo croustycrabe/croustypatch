@@ -21,6 +21,7 @@ pub mod reboot;
 pub mod reports;
 pub mod scheduler;
 pub mod schema;
+pub mod scope;
 pub mod state;
 pub mod tls;
 

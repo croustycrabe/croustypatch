@@ -29,7 +29,11 @@ pub async fn list(state: web::Data<AppState>, user: AuthUser, q: web::Query<Dock
     let out = state
         .db(move |c| {
             let mut query = host_packages::table.inner_join(hosts::table).filter(host_packages::source.eq("docker")).into_boxed();
+            if let Some(ids) = user.host_ids(c, false)? {
+                query = query.filter(hosts::id.eq_any(ids));
+            }
             if let Some(h) = q.host {
+                user.check_host(c, h, false)?;
                 query = query.filter(hosts::id.eq(h));
             }
             if q.updates == Some(true) {

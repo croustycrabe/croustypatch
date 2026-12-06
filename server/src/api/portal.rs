@@ -303,7 +303,12 @@ pub fn view_for(c: &mut PgConnection, id: Uuid) -> ApiResult<Value> {
 pub async fn host_view(state: web::Data<AppState>, user: AuthUser, path: web::Path<Uuid>) -> ApiResult<HttpResponse> {
     user.require("hosts:read")?;
     let id = path.into_inner();
-    let out = state.db(move |c| view_for(c, id)).await?;
+    let out = state
+        .db(move |c| {
+            user.check_host(c, id, false)?;
+            view_for(c, id)
+        })
+        .await?;
     Ok(HttpResponse::Ok().json(out))
 }
 
@@ -361,7 +366,12 @@ pub async fn request(state: web::Data<AppState>, user: AuthUser, body: web::Json
     let b = body.into_inner();
     let install = action_of(&b.action)?;
     let (actor, ip) = (user.username.clone(), user.ip.clone());
-    let task = state.db(move |c| create_request(c, b.host_id, b.app_id, install, &actor, &ip, None)).await?;
+    let task = state
+        .db(move |c| {
+            user.check_host(c, b.host_id, true)?;
+            create_request(c, b.host_id, b.app_id, install, &actor, &ip, None)
+        })
+        .await?;
     crate::gateway::push_pending(&state, b.host_id).await;
     Ok(HttpResponse::Accepted().json(json!({ "status": "queued", "task_id": task, "message": "Deployment command sent to the agent." })))
 }

@@ -299,6 +299,15 @@ export interface Role {
   description: string;
   permissions: string[];
   builtin: boolean;
+  /** True: the role sees every machine group. False: only the groups in `group_access`. */
+  all_groups: boolean;
+  group_access: RoleGroupAccess[];
+}
+
+export interface RoleGroupAccess {
+  group_id: string;
+  /** "write" implies "read" and is needed to change anything on the group's machines. */
+  access: "read" | "write";
 }
 
 export interface Modules {
