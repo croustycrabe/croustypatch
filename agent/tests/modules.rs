@@ -200,7 +200,7 @@ async fn a_registry_that_lists_tags_in_no_order_is_read_to_the_end() {
     assert_eq!(seen.lock().unwrap().iter().filter(|p| p.starts_with("/token")).count(), 1, "one token for the whole listing");
 
     // the inventory entry carries it, next to the digest the running tag tracks
-    let c = docker::Container { name: "immich_server".into(), image_ref: format!("{host}/immich/server:v3.3.1"), image_id: "sha256:aaaa".into(), repo_digests: vec![], compose: None, mounts: vec![], state: "running".into(), health: String::new(), started_at: String::new() };
+    let c = docker::Container { name: "immich_server".into(), image_ref: format!("{host}/immich/server:v3.3.1"), image_id: "sha256:aaaa".into(), repo_digests: vec![], compose: None, mounts: vec![], state: "running".into(), health: String::new(), started_at: String::new(), facts: serde_json::Value::Null };
     let n = docker::newer_version(&img).await;
     assert_eq!(n.as_ref().unwrap().tag, "v3.10.0");
     let e = docker::entry_with(&c, None, n.as_ref(), None);

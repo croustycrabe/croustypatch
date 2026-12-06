@@ -529,3 +529,47 @@ impl Registries {
         out
     }
 }
+
+/// The numbers of a plain release tag: `1.27.3`, `v2.1`, `17.2` (two to four numbers, no suffix, so neither
+/// `1.27-alpine` nor `1.27.3-rc1` nor a single `1`). None for anything else.
+pub fn release_shape(tag: &str) -> Option<Vec<u64>> {
+    let body = tag.strip_prefix('v').unwrap_or(tag);
+    let nums: Option<Vec<u64>> = body.split('.').map(|p| if !p.is_empty() && p.len() <= 6 && p.chars().all(|c| c.is_ascii_digit()) { p.parse().ok() } else { None }).collect();
+    nums.filter(|n| (2..=4).contains(&n.len()))
+}
+
+/// Pages and time for [`list_release_tags`]: bounded so that a huge repository costs a few calls, not hundreds.
+const MAX_RELEASE_PAGES: usize = 10;
+const RELEASE_LISTING_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The plain release tags (see [`release_shape`]) of `image`'s repository, from at most [`MAX_RELEASE_PAGES`] pages
+/// of 1000. Used to find which version tag a floating `latest` is; a partial list is returned as it is (the pin is
+/// only an offer).
+pub async fn list_release_tags(image: &ImageRef) -> Result<Vec<String>> {
+    let kept = std::sync::Mutex::new(Vec::<String>::new());
+    let read = async {
+        let s = Session::for_image(image)?;
+        let mut url = format!("{}/v2/{}/tags/list?n=1000", base_url(image), image.repository);
+        for _ in 0..MAX_RELEASE_PAGES {
+            let r = s.send(reqwest::Method::GET, &url, &image.repository, None).await?;
+            if !r.status().is_success() {
+                bail!("registry answered {} listing the tags of {}", r.status(), image.repository);
+            }
+            let next = r.headers().get("link").and_then(|v| v.to_str().ok()).and_then(|h| next_link_with(h, &image.registry, image.insecure));
+            let body: serde_json::Value = r.json().await?;
+            let page = body.get("tags").and_then(|t| t.as_array()).into_iter().flatten().filter_map(|t| t.as_str());
+            kept.lock().expect("not poisoned").extend(page.filter(|t| release_shape(t).is_some()).map(str::to_owned));
+            match next {
+                Some(n) => url = n,
+                None => break,
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+    let outcome = tokio::time::timeout(RELEASE_LISTING_BUDGET, read).await;
+    let kept = kept.into_inner().expect("not poisoned");
+    match outcome {
+        Ok(Err(e)) if kept.is_empty() => Err(e),
+        _ => Ok(kept),
+    }
+}
