@@ -41,6 +41,9 @@ pub async fn list_hosts(state: web::Data<AppState>, user: AuthUser, q: web::Quer
     let out = state
         .db(move |c| {
             let mut query = hosts::table.into_boxed();
+            if let Some(ids) = user.host_ids(c, false)? {
+                query = query.filter(hosts::id.eq_any(ids));
+            }
             if let Some(s) = &q.status {
                 query = query.filter(hosts::status.eq(s.clone()));
             }
@@ -63,7 +66,9 @@ pub async fn list_hosts(state: web::Data<AppState>, user: AuthUser, q: web::Quer
             let members: Vec<(Uuid, Uuid)> = host_group_members::table.select((host_group_members::host_id, host_group_members::group_id)).load(c)?;
             let mut groups: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
             for (h, g) in members {
-                groups.entry(h).or_default().push(g);
+                if user.group_visible(g) {
+                    groups.entry(h).or_default().push(g);
+                }
             }
             Ok(list
                 .into_iter()
@@ -82,9 +87,10 @@ pub async fn get_host(state: web::Data<AppState>, user: AuthUser, path: web::Pat
     let id = path.into_inner();
     let out = state
         .db(move |c| {
+            user.check_host(c, id, false)?;
             let host: Host = hosts::table.find(id).select(Host::as_select()).first(c).map_err(|_| ApiError::NotFound("host"))?;
             let packages: Vec<HostPackage> = host_packages::table.filter(host_packages::host_id.eq(id)).order((host_packages::candidate.is_null().asc(), host_packages::is_security.desc(), host_packages::name.asc())).select(HostPackage::as_select()).load(c)?;
-            let group_ids: Vec<Uuid> = host_group_members::table.filter(host_group_members::host_id.eq(id)).select(host_group_members::group_id).load(c)?;
+            let group_ids: Vec<Uuid> = host_group_members::table.filter(host_group_members::host_id.eq(id)).select(host_group_members::group_id).load::<Uuid>(c)?.into_iter().filter(|g| user.group_visible(*g)).collect();
             let recent: Vec<Task> = tasks::table.filter(tasks::host_id.eq(id)).order(tasks::created_at.desc()).limit(30).select(Task::as_select()).load(c)?;
             Ok(json!({ "host": host, "group_ids": group_ids, "packages": packages, "tasks": recent }))
         })
@@ -106,6 +112,7 @@ pub async fn host_metrics(state: web::Data<AppState>, user: AuthUser, path: web:
     let hours = q.hours.unwrap_or(24).clamp(1, 24 * 14);
     let out = state
         .db(move |c| {
+            user.check_host(c, id, false)?;
             let (current, at): (serde_json::Value, Option<chrono::DateTime<Utc>>) = hosts::table.find(id).select((hosts::metrics, hosts::metrics_at)).first(c).map_err(|_| ApiError::NotFound("host"))?;
             let pts: Vec<(chrono::DateTime<Utc>, Option<f32>, Option<f32>, Option<f32>)> = host_metrics::table
                 .filter(host_metrics::host_id.eq(id))
@@ -169,6 +176,7 @@ pub async fn update_host(state: web::Data<AppState>, user: AuthUser, path: web::
     let out: Host = state
         .db(move |c| {
             c.transaction::<_, ApiError, _>(|c| {
+                user.check_host(c, id, true)?;
                 #[derive(AsChangeset)]
                 #[diesel(table_name = hosts)]
                 struct P {
@@ -219,7 +227,16 @@ pub async fn update_host(state: web::Data<AppState>, user: AuthUser, path: web::
                     let _ = cur;
                 }
                 if let Some(gs) = &b.group_ids {
-                    diesel::delete(host_group_members::table.filter(host_group_members::host_id.eq(id))).execute(c)?;
+                    // A scoped role may only move a host into groups it can write, and leaves alone the memberships
+                    // in groups it does not hold.
+                    if let Some(bad) = gs.iter().find(|g| !user.group_writable(**g)) {
+                        return Err(if user.group_visible(*bad) { ApiError::forbidden("your role has read-only access to that group") } else { ApiError::NotFound("group") });
+                    }
+                    let mut del = diesel::delete(host_group_members::table.filter(host_group_members::host_id.eq(id))).into_boxed();
+                    if !user.all_groups() {
+                        del = del.filter(host_group_members::group_id.eq_any(user.scope.write.clone()));
+                    }
+                    del.execute(c)?;
                     for g in gs {
                         diesel::insert_into(host_group_members::table).values((host_group_members::host_id.eq(id), host_group_members::group_id.eq(g))).on_conflict_do_nothing().execute(c)?;
                     }
@@ -243,6 +260,7 @@ pub async fn delete_host(state: web::Data<AppState>, user: AuthUser, path: web::
     let id = path.into_inner();
     state
         .db(move |c| {
+            user.check_host(c, id, true)?;
             let n = diesel::delete(hosts::table.find(id)).execute(c)?;
             if n == 0 {
                 return Err(ApiError::NotFound("host"));
@@ -262,6 +280,7 @@ pub(crate) async fn control_task_with(state: &web::Data<AppState>, user: AuthUse
     let id: Uuid = state
         .db(move |c| {
             c.transaction::<_, ApiError, _>(|c| {
+                user.check_host(c, host_id, true)?;
                 let status: String = hosts::table.find(host_id).select(hosts::status).first(c).map_err(|_| ApiError::NotFound("host"))?;
                 if status == "quarantined" && matches!(kind, "scan" | "reboot" | "agent_update") {
                     return Err(ApiError::Conflict("host is quarantined; release it first".into()));
@@ -310,7 +329,13 @@ pub async fn reboot_host(state: web::Data<AppState>, user: AuthUser, path: web::
     if b.message.len() > 200 {
         return Err(ApiError::bad("message must be at most 200 characters"));
     }
-    let asset: String = state.db(move |c| Ok(hosts::table.find(id).select(hosts::asset_type).first::<String>(c).map_err(|_| ApiError::NotFound("host"))?)).await?;
+    let u = user.clone();
+    let asset: String = state
+        .db(move |c| {
+            u.check_host(c, id, true)?;
+            Ok(hosts::table.find(id).select(hosts::asset_type).first::<String>(c).map_err(|_| ApiError::NotFound("host"))?)
+        })
+        .await?;
     let delay = b.delay_minutes.unwrap_or(crate::reboot::default_delay(&asset)).min(24 * 60);
     control_task_with(&state, user, id, "reboot", "host.reboot_requested", Some(json!({ "delay_minutes": delay, "message": b.message }))).await
 }
@@ -339,7 +364,13 @@ pub fn agent_build_for(state: &AppState, facts: &serde_json::Value) -> ApiResult
 pub async fn update_agent(state: web::Data<AppState>, user: AuthUser, path: web::Path<Uuid>) -> ApiResult<HttpResponse> {
     user.require("hosts:write")?;
     let id = path.into_inner();
-    let facts: serde_json::Value = state.db(move |c| Ok(hosts::table.find(id).select(hosts::facts).first(c).map_err(|_| ApiError::NotFound("host"))?)).await?;
+    let u = user.clone();
+    let facts: serde_json::Value = state
+        .db(move |c| {
+            u.check_host(c, id, true)?;
+            Ok(hosts::table.find(id).select(hosts::facts).first(c).map_err(|_| ApiError::NotFound("host"))?)
+        })
+        .await?;
     if !crate::modules::has_capability(&facts, croustypatch_common::protocol::capability::SELF_UPDATE) {
         return Err(ApiError::Conflict("this agent is too old to update itself: re-run the installer one-liner on the host once".into()));
     }
@@ -364,8 +395,8 @@ struct GroupOut {
 pub async fn list_groups(state: web::Data<AppState>, user: AuthUser) -> ApiResult<HttpResponse> {
     user.require("groups:read")?;
     let out = state
-        .db(|c| {
-            let gs: Vec<HostGroup> = host_groups::table.order(host_groups::name.asc()).select(HostGroup::as_select()).load(c)?;
+        .db(move |c| {
+            let gs: Vec<HostGroup> = host_groups::table.order(host_groups::name.asc()).select(HostGroup::as_select()).load::<HostGroup>(c)?.into_iter().filter(|g| user.group_visible(g.id)).collect();
             let counts: Vec<(Uuid, i64)> = host_group_members::table.group_by(host_group_members::group_id).select((host_group_members::group_id, diesel::dsl::count_star())).load(c)?;
             let m: HashMap<Uuid, i64> = counts.into_iter().collect();
             Ok(gs.into_iter().map(|g| GroupOut { host_count: m.get(&g.id).copied().unwrap_or(0), group: g }).collect::<Vec<_>>())
@@ -401,6 +432,7 @@ fn color_ok(c: &str) -> ApiResult<String> {
 
 pub async fn create_group(state: web::Data<AppState>, user: AuthUser, body: web::Json<GroupBody>) -> ApiResult<HttpResponse> {
     user.require("groups:create")?;
+    user.require_all_groups()?;
     let b = body.into_inner();
     name_ok("name", &b.name)?;
     let color = color_ok(&b.color)?;
@@ -422,6 +454,7 @@ pub async fn update_group(state: web::Data<AppState>, user: AuthUser, path: web:
     let color = color_ok(&b.color)?;
     let g: HostGroup = state
         .db(move |c| {
+            user.check_group(id, true)?;
             let g: HostGroup = diesel::update(host_groups::table.find(id)).set((host_groups::name.eq(b.name.trim()), host_groups::description.eq(&b.description), host_groups::color.eq(&color))).returning(HostGroup::as_returning()).get_result(c).map_err(|e| match e {
                 diesel::result::Error::NotFound => ApiError::NotFound("group"),
                 e => e.into(),
@@ -438,6 +471,7 @@ pub async fn delete_group(state: web::Data<AppState>, user: AuthUser, path: web:
     let id = path.into_inner();
     state
         .db(move |c| {
+            user.check_group(id, true)?;
             if diesel::delete(host_groups::table.find(id)).execute(c)? == 0 {
                 return Err(ApiError::NotFound("group"));
             }
@@ -451,7 +485,10 @@ pub async fn delete_group(state: web::Data<AppState>, user: AuthUser, path: web:
 
 pub async fn list_tokens(state: web::Data<AppState>, user: AuthUser) -> ApiResult<HttpResponse> {
     user.require("enrollment:read")?;
-    let rows: Vec<EnrollmentToken> = state.db(|c| Ok(enrollment_tokens::table.order(enrollment_tokens::created_at.desc()).limit(200).select(EnrollmentToken::as_select()).load(c)?)).await?;
+    // a scoped role sees only the tokens that enrol into its own groups
+    let rows: Vec<EnrollmentToken> = state
+        .db(move |c| Ok(enrollment_tokens::table.order(enrollment_tokens::created_at.desc()).limit(200).select(EnrollmentToken::as_select()).load::<EnrollmentToken>(c)?.into_iter().filter(|t| user.all_groups() || t.group_id.is_some_and(|g| user.group_visible(g))).collect::<Vec<_>>()))
+        .await?;
     Ok(HttpResponse::Ok().json(rows))
 }
 
@@ -472,6 +509,11 @@ pub struct NewToken {
 pub async fn create_token(state: web::Data<AppState>, user: AuthUser, body: web::Json<NewToken>) -> ApiResult<HttpResponse> {
     user.require("enrollment:create")?;
     let b = body.into_inner();
+    // a scoped role enrols hosts only into a group it can write
+    match b.group_id {
+        Some(g) => user.check_group(g, true)?,
+        None => user.require_all_groups()?,
+    }
     let env = b.environment.unwrap_or_else(|| "production".into());
     let mode = b.comm_mode.unwrap_or_else(|| "pull".into());
     one_of("environment", &env, &["production", "staging", "dev"])?;
@@ -521,6 +563,12 @@ pub async fn revoke_token(state: web::Data<AppState>, user: AuthUser, path: web:
     let id = path.into_inner();
     state
         .db(move |c| {
+            let gid: Option<Option<Uuid>> = enrollment_tokens::table.find(id).select(enrollment_tokens::group_id).first(c).optional()?;
+            match gid {
+                None => return Err(ApiError::NotFound("token")),
+                Some(Some(g)) => user.check_group(g, true).map_err(|_| ApiError::NotFound("token"))?,
+                Some(None) => user.require_all_groups()?,
+            }
             if diesel::update(enrollment_tokens::table.find(id)).set(enrollment_tokens::revoked.eq(true)).execute(c)? == 0 {
                 return Err(ApiError::NotFound("token"));
             }

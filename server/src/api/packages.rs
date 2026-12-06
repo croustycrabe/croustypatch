@@ -5,7 +5,7 @@ use crate::schema::{host_packages, hosts};
 use crate::state::AppState;
 use actix_web::{web, HttpResponse};
 use diesel::prelude::*;
-use diesel::sql_types::{BigInt, Bool, Nullable, Text};
+use diesel::sql_types::{Array, BigInt, Bool, Nullable, Text};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -52,25 +52,32 @@ pub async fn list_packages(state: web::Data<AppState>, user: AuthUser, q: web::Q
     let page = q.page.unwrap_or(1).clamp(1, 1_000_000);
     let (rows, total): (Vec<PackageRow>, i64) = state
         .db(move |c| {
+            // a scoped role counts only the packages of the hosts it may see
+            let ids = user.host_ids(c, false)?;
+            let (scoped, visible) = (ids.is_some(), ids.unwrap_or_default());
             let total: Total = diesel::sql_query(
-                "SELECT COUNT(*)::bigint AS n FROM (SELECT 1 FROM host_packages WHERE name ILIKE $1 GROUP BY name, source \
+                "SELECT COUNT(*)::bigint AS n FROM (SELECT 1 FROM host_packages WHERE name ILIKE $1 AND ($3 = false OR host_id = ANY($4)) GROUP BY name, source \
                  HAVING ($2 = false OR COUNT(*) FILTER (WHERE candidate IS NOT NULL) > 0)) x",
             )
             .bind::<Text, _>(pattern.clone())
             .bind::<Bool, _>(only)
+            .bind::<Bool, _>(scoped)
+            .bind::<Array<diesel::sql_types::Uuid>, _>(visible.clone())
             .get_result(c)?;
             let rows = diesel::sql_query(
                 "SELECT name, source, COUNT(*)::bigint AS hosts, \
                         (COUNT(*) FILTER (WHERE candidate IS NOT NULL))::bigint AS outdated, \
                         COALESCE(bool_or(is_security) FILTER (WHERE candidate IS NOT NULL), false) AS security, \
                         MAX(candidate) AS latest \
-                 FROM host_packages WHERE name ILIKE $1 \
+                 FROM host_packages WHERE name ILIKE $1 AND ($3 = false OR host_id = ANY($4)) \
                  GROUP BY name, source \
                  HAVING ($2 = false OR COUNT(*) FILTER (WHERE candidate IS NOT NULL) > 0) \
-                 ORDER BY outdated DESC, security DESC, hosts DESC, name ASC, source ASC LIMIT $3 OFFSET $4",
+                 ORDER BY outdated DESC, security DESC, hosts DESC, name ASC, source ASC LIMIT $5 OFFSET $6",
             )
             .bind::<Text, _>(pattern)
             .bind::<Bool, _>(only)
+            .bind::<Bool, _>(scoped)
+            .bind::<Array<diesel::sql_types::Uuid>, _>(visible)
             .bind::<BigInt, _>(per_page)
             .bind::<BigInt, _>((page - 1) * per_page)
             .load(c)?;
@@ -96,9 +103,11 @@ pub async fn package_hosts(state: web::Data<AppState>, user: AuthUser, path: web
     let name = path.into_inner();
     let rows: Vec<PackageHost> = state
         .db(move |c| {
-            let r: Vec<(Uuid, String, String, Option<String>, bool, Value)> = host_packages::table
-                .inner_join(hosts::table)
-                .filter(host_packages::name.eq(&name))
+            let mut q = host_packages::table.inner_join(hosts::table).filter(host_packages::name.eq(&name)).into_boxed();
+            if let Some(ids) = user.host_ids(c, false)? {
+                q = q.filter(hosts::id.eq_any(ids));
+            }
+            let r: Vec<(Uuid, String, String, Option<String>, bool, Value)> = q
                 .order((host_packages::candidate.is_null().asc(), hosts::hostname.asc()))
                 .select((hosts::id, hosts::hostname, host_packages::version, host_packages::candidate, host_packages::is_security, host_packages::cves))
                 .load(c)?;

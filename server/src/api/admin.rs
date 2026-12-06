@@ -4,7 +4,7 @@ use crate::auth::{check_password_policy, json_strings, AuthUser};
 use crate::crypto::hash_password;
 use crate::error::{ApiError, ApiResult};
 use crate::models::{Role, User};
-use crate::schema::{roles, settings, users};
+use crate::schema::{host_groups, role_group_access, roles, settings, users};
 use crate::state::AppState;
 use actix_web::{web, HttpResponse};
 use chrono::Utc;
@@ -145,10 +145,29 @@ pub async fn delete_user(state: web::Data<AppState>, user: AuthUser, path: web::
 
 // ------------------------------------------------------------------------ roles
 
+/// A role as the API shows it: its columns plus `group_access` (`[{group_id, access}]`, `read` or `write`).
+fn role_json(c: &mut PgConnection, r: &Role) -> ApiResult<Value> {
+    let mut v = serde_json::to_value(r).map_err(ApiError::internal)?;
+    v["group_access"] = crate::scope::grants_json(c, r.id)?;
+    Ok(v)
+}
+
 pub async fn list_roles(state: web::Data<AppState>, user: AuthUser) -> ApiResult<HttpResponse> {
     user.require("roles:read")?;
-    let rows: Vec<Role> = state.db(|c| Ok(roles::table.order(roles::name.asc()).select(Role::as_select()).load(c)?)).await?;
-    Ok(HttpResponse::Ok().json(rows))
+    let out: Vec<Value> = state
+        .db(|c| {
+            let rows: Vec<Role> = roles::table.order(roles::name.asc()).select(Role::as_select()).load(c)?;
+            rows.iter().map(|r| role_json(c, r)).collect::<ApiResult<Vec<_>>>()
+        })
+        .await?;
+    Ok(HttpResponse::Ok().json(out))
+}
+
+#[derive(Deserialize, Clone)]
+pub struct GroupGrant {
+    group_id: Uuid,
+    /// `read` or `write` (write implies read).
+    access: String,
 }
 
 /// The permission catalogue: every resource and the actions the server really checks.
@@ -164,6 +183,52 @@ pub struct RoleBody {
     #[serde(default)]
     description: String,
     permissions: Vec<String>,
+    /// Does the role see every machine group (the default)? When false only the groups in `group_access` are reachable.
+    #[serde(default = "yes")]
+    all_groups: bool,
+    #[serde(default)]
+    group_access: Vec<GroupGrant>,
+}
+fn yes() -> bool {
+    true
+}
+
+fn check_grants(c: &mut PgConnection, user: &AuthUser, all_groups: bool, grants: &[GroupGrant]) -> ApiResult<()> {
+    if grants.len() > 500 {
+        return Err(ApiError::bad("at most 500 group grants"));
+    }
+    if let Some(g) = grants.iter().find(|g| !matches!(g.access.as_str(), "read" | "write")) {
+        return Err(ApiError::bad(format!("group access must be read or write, not {}", g.access)));
+    }
+    let mut ids: Vec<Uuid> = grants.iter().map(|g| g.group_id).collect();
+    ids.sort();
+    ids.dedup();
+    if ids.len() != grants.len() {
+        return Err(ApiError::bad("a group appears twice in group_access"));
+    }
+    let found: i64 = host_groups::table.filter(host_groups::id.eq_any(&ids)).count().get_result(c)?;
+    if found != ids.len() as i64 {
+        return Err(ApiError::bad("group_access names a group that does not exist"));
+    }
+    // You cannot hand out more reach than you have.
+    if all_groups {
+        return user.require_all_groups();
+    }
+    for g in grants {
+        let ok = if g.access == "write" { user.group_writable(g.group_id) } else { user.group_visible(g.group_id) };
+        if !ok {
+            return Err(ApiError::forbidden("you cannot grant access to a group you do not hold"));
+        }
+    }
+    Ok(())
+}
+
+fn save_grants(c: &mut PgConnection, role: Uuid, grants: &[GroupGrant]) -> ApiResult<()> {
+    diesel::delete(role_group_access::table.filter(role_group_access::role_id.eq(role))).execute(c)?;
+    for g in grants {
+        diesel::insert_into(role_group_access::table).values((role_group_access::role_id.eq(role), role_group_access::group_id.eq(g.group_id), role_group_access::access.eq(&g.access))).execute(c)?;
+    }
+    Ok(())
 }
 
 fn check_permissions(perms: &[String]) -> ApiResult<()> {
@@ -184,8 +249,14 @@ fn ensure_can_grant(user: &AuthUser, perms: &[String]) -> ApiResult<()> {
 
 /// A user may only be given a role whose permissions the caller already holds.
 fn ensure_can_assign_role(c: &mut PgConnection, user: &AuthUser, role_id: Uuid) -> ApiResult<()> {
-    let perms: Value = roles::table.find(role_id).select(roles::permissions).first(c).map_err(|_| ApiError::bad("unknown role"))?;
-    ensure_can_grant(user, &json_strings(&perms))
+    let (perms, name, all_groups): (Value, String, bool) = roles::table.find(role_id).select((roles::permissions, roles::name, roles::all_groups)).first(c).map_err(|_| ApiError::bad("unknown role"))?;
+    ensure_can_grant(user, &json_strings(&perms))?;
+    // ... nor more machine groups than you reach
+    let target = crate::scope::Scope::load(c, role_id, all_groups || name == "super_admin")?;
+    if !user.all_groups() && (target.all || target.read.iter().any(|g| !user.group_visible(*g)) || target.write.iter().any(|g| !user.group_writable(*g))) {
+        return Err(ApiError::forbidden("that role reaches machine groups you do not hold"));
+    }
+    Ok(())
 }
 
 pub async fn create_role(state: web::Data<AppState>, user: AuthUser, body: web::Json<RoleBody>) -> ApiResult<HttpResponse> {
@@ -194,17 +265,21 @@ pub async fn create_role(state: web::Data<AppState>, user: AuthUser, body: web::
     name_ok("name", &b.name)?;
     check_permissions(&b.permissions)?;
     ensure_can_grant(&user, &b.permissions)?;
-    let role: Role = state
+    let out: Value = state
         .db(move |c| {
-            let r: Role = diesel::insert_into(roles::table)
-                .values((roles::name.eq(b.name.trim()), roles::description.eq(&b.description), roles::permissions.eq(json!(b.permissions))))
-                .returning(Role::as_returning())
-                .get_result(c)?;
-            audit::record(c, Event::new(&user.username, "role.created").target("role", &r.id.to_string()).details(json!({"name": r.name, "permissions": r.permissions})).ip(&user.ip))?;
-            Ok(r)
+            c.transaction::<_, ApiError, _>(|c| {
+                check_grants(c, &user, b.all_groups, &b.group_access)?;
+                let r: Role = diesel::insert_into(roles::table)
+                    .values((roles::name.eq(b.name.trim()), roles::description.eq(&b.description), roles::permissions.eq(json!(b.permissions)), roles::all_groups.eq(b.all_groups)))
+                    .returning(Role::as_returning())
+                    .get_result(c)?;
+                save_grants(c, r.id, &b.group_access)?;
+                audit::record(c, Event::new(&user.username, "role.created").target("role", &r.id.to_string()).details(json!({"name": r.name, "permissions": r.permissions, "all_groups": r.all_groups, "group_access": b.group_access.iter().map(|g| json!({"group_id": g.group_id, "access": g.access})).collect::<Vec<_>>()})).ip(&user.ip))?;
+                role_json(c, &r)
+            })
         })
         .await?;
-    Ok(HttpResponse::Created().json(role))
+    Ok(HttpResponse::Created().json(out))
 }
 
 pub async fn update_role(state: web::Data<AppState>, user: AuthUser, path: web::Path<Uuid>, body: web::Json<RoleBody>) -> ApiResult<HttpResponse> {
@@ -214,18 +289,22 @@ pub async fn update_role(state: web::Data<AppState>, user: AuthUser, path: web::
     name_ok("name", &b.name)?;
     check_permissions(&b.permissions)?;
     ensure_can_grant(&user, &b.permissions)?;
-    let role: Role = state
+    let out: Value = state
         .db(move |c| {
-            let builtin: bool = roles::table.find(id).select(roles::builtin).first(c).map_err(|_| ApiError::NotFound("role"))?;
-            if builtin {
-                return Err(ApiError::bad("built-in roles cannot be edited; create a custom role instead"));
-            }
-            let r: Role = diesel::update(roles::table.find(id)).set((roles::name.eq(b.name.trim()), roles::description.eq(&b.description), roles::permissions.eq(json!(b.permissions)))).returning(Role::as_returning()).get_result(c)?;
-            audit::record(c, Event::new(&user.username, "role.updated").target("role", &id.to_string()).details(json!({"permissions": r.permissions})).ip(&user.ip))?;
-            Ok(r)
+            c.transaction::<_, ApiError, _>(|c| {
+                let builtin: bool = roles::table.find(id).select(roles::builtin).first(c).map_err(|_| ApiError::NotFound("role"))?;
+                if builtin {
+                    return Err(ApiError::bad("built-in roles cannot be edited; create a custom role instead"));
+                }
+                check_grants(c, &user, b.all_groups, &b.group_access)?;
+                let r: Role = diesel::update(roles::table.find(id)).set((roles::name.eq(b.name.trim()), roles::description.eq(&b.description), roles::permissions.eq(json!(b.permissions)), roles::all_groups.eq(b.all_groups))).returning(Role::as_returning()).get_result(c)?;
+                save_grants(c, id, &b.group_access)?;
+                audit::record(c, Event::new(&user.username, "role.updated").target("role", &id.to_string()).details(json!({"permissions": r.permissions, "all_groups": r.all_groups, "group_access": b.group_access.iter().map(|g| json!({"group_id": g.group_id, "access": g.access})).collect::<Vec<_>>()})).ip(&user.ip))?;
+                role_json(c, &r)
+            })
         })
         .await?;
-    Ok(HttpResponse::Ok().json(role))
+    Ok(HttpResponse::Ok().json(out))
 }
 
 pub async fn delete_role(state: web::Data<AppState>, user: AuthUser, path: web::Path<Uuid>) -> ApiResult<HttpResponse> {

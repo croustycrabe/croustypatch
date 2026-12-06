@@ -93,7 +93,7 @@ pub fn ensure_roles(conn: &mut PgConnection) -> ApiResult<()> {
             .values((roles::name.eq(*name), roles::description.eq(*desc), roles::permissions.eq(json!(perms)), roles::builtin.eq(true)))
             .on_conflict(roles::name)
             .do_update()
-            .set((roles::description.eq(*desc), roles::permissions.eq(json!(perms)), roles::builtin.eq(true)))
+            .set((roles::description.eq(*desc), roles::permissions.eq(json!(perms)), roles::builtin.eq(true), roles::all_groups.eq(true)))
             .execute(conn)?;
     }
     Ok(())
@@ -235,6 +235,8 @@ pub struct AuthUser {
     pub must_change_password: bool,
     pub language: String,
     pub ip: String,
+    /// Which machine groups the role reaches (see `crate::scope`). API tokens carry their user's scope.
+    pub scope: crate::scope::Scope,
 }
 
 impl AuthUser {
@@ -250,7 +252,7 @@ impl AuthUser {
     }
 }
 
-type Row = (Uuid, String, bool, bool, String, String, Value);
+type Row = (Uuid, String, bool, bool, String, String, Value, Uuid, bool);
 
 impl FromRequest for AuthUser {
     type Error = ApiError;
@@ -298,7 +300,7 @@ impl FromRequest for AuthUser {
                         .inner_join(roles::table)
                         .filter(users::id.eq(uid))
                         .filter(users::disabled.eq(false))
-                        .select((users::id, users::username, users::disabled, users::must_change_password, users::language, roles::name, roles::permissions))
+                        .select((users::id, users::username, users::disabled, users::must_change_password, users::language, roles::name, roles::permissions, roles::id, roles::all_groups))
                         .first(c)
                         .optional()?
                         .ok_or(ApiError::Unauthorized)?;
@@ -307,7 +309,11 @@ impl FromRequest for AuthUser {
                     Ok((row, must_enroll))
                 })
                 .await?;
+            // super_admin always sees everything, whatever its row says
+            let (role_id, all_groups) = (row.7, row.8 || row.5 == "super_admin");
+            let scope = state.db(move |c| crate::scope::Scope::load(c, role_id, all_groups)).await?;
             let user = AuthUser {
+                scope,
                 id: row.0,
                 username: row.1,
                 must_change_password: row.3,
@@ -443,7 +449,8 @@ pub async fn me(state: web::Data<AppState>, user: AuthUser) -> ApiResult<HttpRes
     Ok(HttpResponse::Ok().json(json!({
         "id": user.id, "username": user.username, "role": user.role, "permissions": user.permissions,
         "language": user.language, "must_change_password": user.must_change_password, "email": email,
-        "two_factor": two_factor, "two_factor_available": local, "mfa_enroll_required": enroll
+        "two_factor": two_factor, "two_factor_available": local, "mfa_enroll_required": enroll,
+        "all_groups": user.scope.all, "read_groups": user.scope.read, "write_groups": user.scope.write
     })))
 }
 

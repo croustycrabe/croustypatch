@@ -36,9 +36,11 @@ struct PolicyOut {
 pub async fn list_policies(state: web::Data<AppState>, user: AuthUser) -> ApiResult<HttpResponse> {
     user.require("policies:read")?;
     let out = state
-        .db(|c| {
+        .db(move |c| {
             let ps: Vec<Policy> = policies::table.order((policies::priority.asc(), policies::name.asc())).select(Policy::as_select()).load(c)?;
-            let links: Vec<(Uuid, Uuid)> = policy_groups::table.select((policy_groups::policy_id, policy_groups::group_id)).load(c)?;
+            // a scoped role sees the policies of its own groups, and only those groups
+            let links: Vec<(Uuid, Uuid)> = policy_groups::table.select((policy_groups::policy_id, policy_groups::group_id)).load::<(Uuid, Uuid)>(c)?.into_iter().filter(|(_, g)| user.group_visible(*g)).collect();
+            let ps: Vec<Policy> = if user.all_groups() { ps } else { ps.into_iter().filter(|p| links.iter().any(|(pid, _)| *pid == p.id)).collect() };
             let mut m: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
             for (p, g) in links {
                 m.entry(p).or_default().push(g);
@@ -91,6 +93,7 @@ fn parse_def(v: &Value) -> ApiResult<PolicyDef> {
 
 pub async fn create_policy(state: web::Data<AppState>, user: AuthUser, body: web::Json<PolicyBody>) -> ApiResult<HttpResponse> {
     user.require("policies:create")?;
+    user.require_all_groups()?;
     let b = body.into_inner();
     name_ok("name", &b.name)?;
     let def = parse_def(&b.definition)?;
@@ -115,6 +118,7 @@ pub async fn create_policy(state: web::Data<AppState>, user: AuthUser, body: web
 
 pub async fn update_policy(state: web::Data<AppState>, user: AuthUser, path: web::Path<Uuid>, body: web::Json<PolicyBody>) -> ApiResult<HttpResponse> {
     user.require("policies:write")?;
+    user.require_all_groups()?;
     let id = path.into_inner();
     let b = body.into_inner();
     name_ok("name", &b.name)?;
@@ -145,6 +149,7 @@ pub async fn update_policy(state: web::Data<AppState>, user: AuthUser, path: web
 
 pub async fn delete_policy(state: web::Data<AppState>, user: AuthUser, path: web::Path<Uuid>) -> ApiResult<HttpResponse> {
     user.require("policies:delete")?;
+    user.require_all_groups()?;
     let id = path.into_inner();
     state
         .db(move |c| {
@@ -168,7 +173,12 @@ pub async fn simulate(state: web::Data<AppState>, user: AuthUser, body: web::Jso
     user.require("policies:read")?;
     let b = body.into_inner();
     let def = parse_def(&b.definition)?;
-    let out = state.db(move |c| planner::simulate(c, b.host_id, &def)).await?;
+    let out = state
+        .db(move |c| {
+            user.check_host(c, b.host_id, false)?;
+            planner::simulate(c, b.host_id, &def)
+        })
+        .await?;
     Ok(HttpResponse::Ok().json(out))
 }
 
@@ -195,7 +205,12 @@ pub async fn preview_schedule(user: AuthUser, body: web::Json<SchedulePreviewBod
 pub async fn host_patching(state: web::Data<AppState>, user: AuthUser, path: web::Path<Uuid>) -> ApiResult<HttpResponse> {
     user.require("hosts:read")?;
     let id = path.into_inner();
-    let out = state.db(move |c| planner::explain(c, id, Utc::now())).await?;
+    let out = state
+        .db(move |c| {
+            user.check_host(c, id, false)?;
+            planner::explain(c, id, Utc::now())
+        })
+        .await?;
     Ok(HttpResponse::Ok().json(out))
 }
 
@@ -222,6 +237,12 @@ pub async fn list_tasks(state: web::Data<AppState>, user: AuthUser, q: web::Quer
     let out = state
         .db(move |c| {
             let mut query = tasks::table.inner_join(hosts::table).into_boxed();
+            if let Some(h) = q.host_id {
+                user.check_host(c, h, false)?;
+            }
+            if let Some(ids) = user.host_ids(c, false)? {
+                query = query.filter(tasks::host_id.eq_any(ids));
+            }
             if let Some(s) = q.status {
                 // "open" is a convenience alias for every non-terminal status
                 if s == "open" {
@@ -248,6 +269,7 @@ pub async fn get_task(state: web::Data<AppState>, user: AuthUser, path: web::Pat
     let id = path.into_inner();
     let out = state
         .db(move |c| {
+            user.check_task(c, id, false)?;
             let (task, hostname): (Task, String) = tasks::table.inner_join(hosts::table).filter(tasks::id.eq(id)).select((Task::as_select(), hosts::hostname)).first(c).map_err(|_| ApiError::NotFound("task"))?;
             let events: Vec<TaskEvent> = task_events::table.filter(task_events::task_id.eq(id)).order(task_events::id.asc()).select(TaskEvent::as_select()).load(c)?;
             Ok(json!({ "task": TaskRow { task, hostname }, "events": events }))
@@ -325,6 +347,18 @@ pub async fn create_tasks(state: web::Data<AppState>, user: AuthUser, body: web:
     }
     if let Some(bad) = b.packages.iter().find(|p| !is_valid_package_name(p)) {
         return Err(ApiError::bad(format!("invalid package name: {bad}")));
+    }
+    // every host must be one the user may change, or nothing is created (404 for a host they cannot see)
+    if !user.all_groups() {
+        let (u, ids) = (user.clone(), b.host_ids.clone());
+        state
+            .db(move |c| {
+                for h in ids {
+                    u.check_host(c, h, true)?;
+                }
+                Ok(())
+            })
+            .await?;
     }
     if b.to_latest {
         if b.scope != UpdateScope::Docker || b.packages.is_empty() || b.packages.iter().any(|p| !p.starts_with("docker:")) {
@@ -515,6 +549,7 @@ async fn create_retag_tasks(state: &web::Data<AppState>, user: AuthUser, b: NewT
 /// Move a task between states, guarded by its current state.
 fn transition(c: &mut PgConnection, user: &AuthUser, id: Uuid, from: &[&str], to: &str, action: &str, extra: impl FnOnce(&mut PgConnection, &Task) -> ApiResult<()>) -> ApiResult<Uuid> {
     c.transaction::<_, ApiError, _>(|c| {
+        user.check_task(c, id, true)?;
         let task: Task = tasks::table.find(id).for_update().select(Task::as_select()).first(c).map_err(|_| ApiError::NotFound("task"))?;
         if !from.contains(&task.status.as_str()) {
             return Err(ApiError::Conflict(format!("task is {}, expected {}", task.status, from.join(" or "))));
@@ -571,6 +606,7 @@ pub async fn rollback_task(state: web::Data<AppState>, user: AuthUser, path: web
     let (host_id, new_id) = state
         .db(move |c| {
             c.transaction::<_, ApiError, _>(|c| {
+                user.check_task(c, parent, true)?;
                 let t: Task = tasks::table.find(parent).select(Task::as_select()).first(c).map_err(|_| ApiError::NotFound("task"))?;
                 if !matches!(t.kind.as_str(), "patch" | "docker") || !matches!(t.status.as_str(), "succeeded" | "failed" | "soaking") {
                     return Err(ApiError::Conflict("only a finished or soaking patch task can be rolled back".into()));
@@ -606,20 +642,25 @@ pub async fn list_vulns(state: web::Data<AppState>, user: AuthUser, q: web::Quer
     let q = q.into_inner();
     let out = state
         .db(move |c| {
-            let mut query = vulnerabilities::table.into_boxed();
-            if let Some(t) = q.q.filter(|t| !t.trim().is_empty()) {
-                let like = format!("%{}%", t.trim().replace('%', "\\%").replace('_', "\\_"));
-                query = query.filter(vulnerabilities::cve_id.ilike(like.clone()).or(vulnerabilities::summary.ilike(like)));
-            }
-            let rows: Vec<Vulnerability> = query.order((vulnerabilities::cvss.desc().nulls_last(), vulnerabilities::cve_id.desc())).limit(q.limit.unwrap_or(200).clamp(1, 1000)).select(Vulnerability::as_select()).load(c)?;
-            // How many hosts still carry each CVE (unpatched = update pending)?
-            let pend: Vec<(Uuid, Value)> = host_packages::table.filter(host_packages::candidate.is_not_null()).select((host_packages::host_id, host_packages::cves)).load(c)?;
+            let visible = user.host_set(c, false)?;
+            // How many hosts still carry each CVE (unpatched = update pending)? Only the hosts the user may see count.
+            let pend: Vec<(Uuid, Value)> = host_packages::table.filter(host_packages::candidate.is_not_null()).select((host_packages::host_id, host_packages::cves)).load::<(Uuid, Value)>(c)?.into_iter().filter(|(h, _)| visible.as_ref().is_none_or(|v| v.contains(h))).collect();
             let mut exposure: HashMap<String, std::collections::HashSet<Uuid>> = HashMap::new();
             for (h, cves) in pend {
                 for cve in cves.as_array().into_iter().flatten().filter_map(|x| x.as_str()) {
                     exposure.entry(cve.to_string()).or_default().insert(h);
                 }
             }
+            let mut query = vulnerabilities::table.into_boxed();
+            if visible.is_some() {
+                // a scoped role sees the CVEs that touch its own hosts, not the whole feed
+                query = query.filter(vulnerabilities::cve_id.eq_any(exposure.keys().cloned().collect::<Vec<_>>()));
+            }
+            if let Some(t) = q.q.filter(|t| !t.trim().is_empty()) {
+                let like = format!("%{}%", t.trim().replace('%', "\\%").replace('_', "\\_"));
+                query = query.filter(vulnerabilities::cve_id.ilike(like.clone()).or(vulnerabilities::summary.ilike(like)));
+            }
+            let rows: Vec<Vulnerability> = query.order((vulnerabilities::cvss.desc().nulls_last(), vulnerabilities::cve_id.desc())).limit(q.limit.unwrap_or(200).clamp(1, 1000)).select(Vulnerability::as_select()).load(c)?;
             Ok(rows.into_iter().map(|v| { let n = exposure.get(&v.cve_id).map(|s| s.len()).unwrap_or(0); json!({ "vulnerability": v, "exposed_hosts": n }) }).collect::<Vec<_>>())
         })
         .await?;
@@ -641,6 +682,7 @@ pub struct VulnImport {
 /// Import a CVE feed (air-gapped mode: pushed from a bastion; connected mode: any script).
 pub async fn import_vulns(state: web::Data<AppState>, user: AuthUser, body: web::Json<Vec<VulnImport>>) -> ApiResult<HttpResponse> {
     user.require("vulnerabilities:write")?;
+    user.require_all_groups()?;
     let items = body.into_inner();
     if items.len() > 50_000 {
         return Err(ApiError::bad("at most 50000 entries per import"));
@@ -675,8 +717,37 @@ pub async fn import_vulns(state: web::Data<AppState>, user: AuthUser, body: web:
 
 pub async fn list_waivers(state: web::Data<AppState>, user: AuthUser) -> ApiResult<HttpResponse> {
     user.require("waivers:read")?;
-    let rows: Vec<Waiver> = state.db(|c| Ok(waivers::table.order(waivers::created_at.desc()).limit(500).select(Waiver::as_select()).load(c)?)).await?;
+    let rows: Vec<Waiver> = state
+        .db(move |c| {
+            let visible = user.host_set(c, false)?;
+            let rows: Vec<Waiver> = waivers::table.order(waivers::created_at.desc()).limit(500).select(Waiver::as_select()).load(c)?;
+            Ok(rows.into_iter().filter(|w| waiver_visible(&user, visible.as_ref(), w.host_id, w.group_id)).collect::<Vec<_>>())
+        })
+        .await?;
     Ok(HttpResponse::Ok().json(rows))
+}
+
+/// A waiver targets one host or one group; a scoped role sees the ones inside its scope.
+pub(crate) fn waiver_visible(user: &AuthUser, hosts: Option<&std::collections::HashSet<Uuid>>, host: Option<Uuid>, group: Option<Uuid>) -> bool {
+    match (host, group) {
+        (Some(h), _) => hosts.is_none_or(|v| v.contains(&h)),
+        (None, Some(g)) => user.group_visible(g),
+        (None, None) => user.all_groups(),
+    }
+}
+
+/// 404 unless the waiver is inside the user's scope.
+fn check_waiver(c: &mut PgConnection, user: &AuthUser, id: Uuid) -> ApiResult<()> {
+    if user.all_groups() {
+        return Ok(());
+    }
+    let (host, group): (Option<Uuid>, Option<Uuid>) = waivers::table.find(id).select((waivers::host_id, waivers::group_id)).first(c).map_err(|_| ApiError::NotFound("waiver"))?;
+    let visible = user.host_set(c, false)?;
+    if waiver_visible(user, visible.as_ref(), host, group) {
+        Ok(())
+    } else {
+        Err(ApiError::NotFound("waiver"))
+    }
 }
 
 #[derive(Deserialize)]
@@ -716,6 +787,12 @@ pub async fn create_waiver(state: web::Data<AppState>, user: AuthUser, body: web
     }
     let w: Waiver = state
         .db(move |c| {
+            if let Some(h) = b.host_id {
+                user.check_host(c, h, true)?;
+            }
+            if let Some(g) = b.group_id {
+                user.check_group(g, true)?;
+            }
             let w: Waiver = diesel::insert_into(waivers::table)
                 .values((waivers::host_id.eq(b.host_id), waivers::group_id.eq(b.group_id), waivers::cve_id.eq(&b.cve_id), waivers::package.eq(&b.package), waivers::reason.eq(b.reason.trim()), waivers::compensating_controls.eq(b.compensating_controls.trim()), waivers::requested_by.eq(&user.username), waivers::expires_at.eq(b.expires_at)))
                 .returning(Waiver::as_returning())
@@ -738,6 +815,7 @@ pub async fn approve_waiver(state: web::Data<AppState>, user: AuthUser, path: we
     let w: Waiver = state
         .db(move |c| {
             c.transaction::<_, ApiError, _>(|c| {
+                check_waiver(c, &user, id)?;
                 let w: Waiver = waivers::table.find(id).for_update().select(Waiver::as_select()).first(c).map_err(|_| ApiError::NotFound("waiver"))?;
                 if w.status != "pending" || w.expires_at <= Utc::now() {
                     return Err(ApiError::Conflict(format!("waiver is {}", w.status)));
@@ -775,6 +853,7 @@ async fn close_waiver(state: web::Data<AppState>, user: AuthUser, id: Uuid, from
     }
     state
         .db(move |c| {
+            check_waiver(c, &user, id)?;
             let n = diesel::update(waivers::table.find(id).filter(waivers::status.eq_any(from))).set(waivers::status.eq(to)).execute(c)?;
             if n == 0 {
                 return Err(ApiError::Conflict("waiver is not in a state that allows this".into()));

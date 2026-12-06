@@ -17,6 +17,7 @@ pub struct Role {
     pub permissions: Value,
     pub builtin: bool,
     pub created_at: Ts,
+    pub all_groups: bool,
 }
 
 #[derive(Queryable, Selectable, Serialize, Clone, Debug)]

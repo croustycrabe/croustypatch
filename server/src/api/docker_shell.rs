@@ -86,10 +86,12 @@ pub async fn migration(state: web::Data<AppState>, user: AuthUser, q: web::Query
     if !docker_migration::valid_container(&name) {
         return Err(ApiError::bad("not a container name"));
     }
-    let can_run = user.can(PERMISSION);
     let st = state.clone();
     let out = state
         .db(move |c| {
+            user.check_host(c, q.host_id, false)?;
+            // running the steps needs the permission and write access to the host's groups
+            let can_run = user.can(PERMISSION) && user.can_see_host(c, q.host_id, true)?;
             let l = load(c, q.host_id, &name, q.to)?;
             let ai = ai_config(c, &st).is_some();
             let mut out = json!({
@@ -125,6 +127,7 @@ pub async fn plan(state: web::Data<AppState>, user: AuthUser, body: web::Json<Mi
     let st = state.clone();
     let (ctx, cfg) = state
         .db(move |c| {
+            user.check_host(c, q.host_id, true)?;
             let l = load(c, q.host_id, &name, q.to)?;
             let cfg = ai_config(c, &st).ok_or_else(|| ApiError::Conflict("no AI provider is configured or it is switched off: Settings > AI".into()))?;
             let ctx = l.ctx.map_err(|why| ApiError::bad(why))?;
@@ -177,6 +180,7 @@ pub async fn run(state: web::Data<AppState>, user: AuthUser, body: web::Json<She
     let id: Uuid = state
         .db(move |c| {
             c.transaction::<_, ApiError, _>(|c| {
+                user.check_host(c, host, true)?;
                 let (status, facts, modules): (String, Value, Value) = hosts::table.find(host).select((hosts::status, hosts::facts, hosts::modules)).first(c).map_err(|_| ApiError::NotFound("host"))?;
                 if matches!(status.as_str(), "quarantined" | "pending") {
                     return Err(ApiError::Conflict(format!("the host is {status}")));

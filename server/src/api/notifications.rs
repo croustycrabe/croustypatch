@@ -411,6 +411,8 @@ pub async fn send_digest_now(state: web::Data<AppState>, user: AuthUser, path: w
 /// Recent deliveries, newest first.
 pub async fn history(state: web::Data<AppState>, user: AuthUser) -> ApiResult<HttpResponse> {
     user.require("settings:read")?;
+    // deliveries name hosts and groups: not for a role limited to some groups
+    user.require_all_groups()?;
     type Row = (Uuid, Option<Uuid>, Uuid, String, String, String, String, i32, String, DateTime<Utc>, Option<DateTime<Utc>>);
     let rows: Vec<Row> = state
         .db(|c| {

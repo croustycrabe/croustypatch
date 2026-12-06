@@ -29,13 +29,47 @@ character set before use. Health probes accept only `tcp`, `http(s)` and service
 - Sessions: HS256 JWT in an `HttpOnly`, `SameSite=Strict` cookie (`Secure` over HTTPS); state-changing
   requests from a browser must come from the same origin (also correct over HTTP/2, where there is no `Host` header).
 - RBAC: `module:action` permissions with wildcards; a user can only create roles or assign roles whose
-  permissions they hold themselves.
+  permissions they hold themselves. Roles can be limited to machine groups (see below).
 - Secrets in the database (AI API key) are encrypted with AES-256-GCM using the master key and wiped from
   memory after use. Settings never return a stored secret.
 - **Audit log**: append-only (database triggers refuse update, delete and truncate) and hash-chained, so a
   row edited by someone who disables the triggers is detected at verification. The check proves
   tampering after the fact; it cannot prove the *latest* entries were not removed unless you also record the
   head hash elsewhere (export it periodically).
+
+## Roles scoped to machine groups (0.11)
+
+A role either sees every machine (`all_groups`, the default; the built-in roles and `super_admin` always do) or only
+the machines that belong to a group it holds a grant on. The grants are `role_group_access(role_id, group_id, access)`
+with `access` = `read` or `write`; `write` implies `read`. The effective right is **permission AND group scope**: a
+grant never gives a permission, and a permission never reaches a machine outside the scope.
+
+- A machine is visible when it is a member of at least one group the role may read; it is changeable when it is a
+  member of at least one group the role may write. A machine in no group is visible only to all-groups roles.
+- A machine outside the scope does not exist for the user: every endpoint answers **404**, the same as for an
+  unknown id. A visible machine the role may only read answers **403** to any change (host edit or delete, scan,
+  quarantine, release, reboot, agent update, patch tasks, approve/reject/cancel/rollback, app center install,
+  Docker migration console, waivers on it).
+- The scope is loaded with the user on each request (`AuthUser.scope`, `server/src/scope.rs`) and API tokens and
+  MCP calls use their user's scope. Helpers: `user.check_host(c, id, write)`, `user.check_task`, `user.check_group`,
+  `user.host_ids(c, write)` (`None` = no filtering) and `user.require_all_groups()`.
+- Filtered by scope: hosts, host detail, metrics and patching explanation, groups (and their member ids), packages
+  and the hosts of a package, vulnerabilities (only CVEs present on visible machines, with the visible exposure),
+  tasks and their detail, the Docker menu and migration console, the app center view of a host, waivers, the audit
+  log (only entries about visible machines), the dashboard counters, activity and patch calendar, enrolment tokens
+  (only those enrolling into a visible group), policies (only those that reach a visible group), reports (only those
+  limited to visible groups) and the MCP tools.
+- Not available to a scoped role (403), because the data or the effect is global: server logs, notification history,
+  creating a group, creating, changing or deleting policies, importing the CVE feed, creating, changing, deleting or
+  sending reports, and an enrolment token without a group. Settings, the catalog and notification channels stay
+  governed by their permissions only: give those to a scoped role only if the whole configuration may be seen.
+- Changing a machine's groups needs `write` on every group it is put into; memberships in groups the role cannot see
+  are left untouched.
+- A role manager cannot grant more reach than it has: a scoped role cannot create an all-groups role, grant a group it
+  does not hold, or raise `read` to `write`, and cannot assign a role that reaches more than its own.
+- Roles API: `GET/POST /roles` and `PUT /roles/{id}` carry `all_groups: bool` and `group_access: [{group_id, access}]`
+  (the PUT replaces the grants). Deleting a group removes its grants. `GET /auth/me` returns `all_groups`,
+  `read_groups` and `write_groups`.
 
 ## App center self-service (0.7)
 

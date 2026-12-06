@@ -7,6 +7,15 @@ diesel::table! {
         permissions -> Jsonb,
         builtin -> Bool,
         created_at -> Timestamptz,
+        all_groups -> Bool,
+    }
+}
+
+diesel::table! {
+    role_group_access (role_id, group_id) {
+        role_id -> Uuid,
+        group_id -> Uuid,
+        access -> Text,
     }
 }
 
@@ -240,6 +249,8 @@ diesel::table! {
 }
 
 diesel::joinable!(users -> roles (role_id));
+diesel::joinable!(role_group_access -> roles (role_id));
+diesel::joinable!(role_group_access -> host_groups (group_id));
 diesel::joinable!(host_group_members -> hosts (host_id));
 diesel::joinable!(host_group_members -> host_groups (group_id));
 diesel::joinable!(host_packages -> hosts (host_id));
@@ -335,6 +346,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     roles, users, dashboard_layouts, settings, host_groups, hosts, host_group_members,
     enrollment_tokens, host_packages, vulnerabilities, policies, policy_groups, tasks,
     task_events, waivers, audit_log, notification_channels, notification_rules, notifications, api_tokens, portal_apps,
+    role_group_access,
 );
 
 diesel::table! {
