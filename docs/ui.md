@@ -54,6 +54,28 @@ first page every 10 s. The server's messages are kept in memory since it started
 stays on the container's standard output. The audit log stays the record of who changed what; Logs is for
 understanding what happened.
 
+## Docker page: advice and update actions (0.11)
+
+Contract: `docs/docker-advice-contract.md`. Components: `DockerList.tsx`, `DockerAdvice.tsx`, `DockerMigration.tsx`.
+
+- **Advice badge:** under a container's name, a tag with the number of findings and the highest severity, written out
+  ("Advice: 4 (medium)") with the status icon, so severity never relies on colour. It comes from `advice_count` of
+  `GET /docker`; no count (old server or agent), or all zero, shows no badge. It opens a dialog fed by
+  `GET /docker/{host}/{container}/advice`: findings with severity tags, detail, a copyable compose snippet
+  (`fix.kind == snippet`) and, for `fix.kind == pin_tag`, a **Pin to <tag>** button (needs `hosts:write` and
+  `tasks:create`) that queues `POST /tasks {host_ids, scope: 'docker', packages: ['docker:<name>'], pin: true}`.
+  Pinning is the only action that changes anything; the dialog says the rest is advisory.
+- **Ask the AI:** shown when the endpoint reports `ai.available`; it calls `POST .../advice/ai`, displays the cached
+  `ai_review` (model, date, text, suggestions with copyable yaml) and states that it is advisory only, that nothing is
+  changed and that only technical facts (never environment values) are sent. The AI profile for this use is chosen in
+  Settings > AI next to the two other use cases (`docker_advice`).
+- **Update actions:** the migration console button appears only when `update_kind == 'migration'`. For `version` the
+  normal **apply version** button (retag flow) is the only action, and holders of `docker:shell` (super administrator by
+  default) get a small **Advanced** button that still opens the console. When `update_kind` is missing (older
+  server) the console button is shown as before.
+- The dialog moves focus into itself (native `<dialog>`), closes with Escape, and the snippet blocks are focusable so
+  they can be scrolled with the keyboard.
+
 ## Add agent
 
 The primary action of the product, reachable from the sidebar, the Hosts page, the Agent tokens page, the empty

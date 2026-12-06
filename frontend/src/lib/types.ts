@@ -193,6 +193,10 @@ export interface DockerData {
     latest: { tag: string; major: boolean; same_major: string | null; apply?: { mode: 'file' | 'manual'; file?: string; reason?: string; already?: boolean } } | null;
     /** What the agent's registry checks found: `digest` ok / pinned / offline / error: …; `tags` listed / probed / not_version / pinned / offline / error: … */
     check?: { digest: string; tags: string } | null;
+    /** 0.11 (absent on old servers): advisor summary, what the update needs, and the floating-tag pin the agent found. */
+    advice_count?: AdviceCount;
+    update_kind?: 'version' | 'migration';
+    pin?: { tag: string; same_digest: boolean } | null;
   }[];
 }
 
@@ -371,7 +375,7 @@ export interface Layout {
 
 /** One AI endpoint. `simple` = cheap model (risk validation), `complex` = stronger model (Docker upgrade plans). The key is never returned: `api_key_set` says one is stored. */
 export interface AiProfile { id: string; name: string; tier: 'simple' | 'complex'; base_url: string; model: string; api_key: string; api_key_set?: boolean; enabled: boolean; timeout_secs?: number }
-export interface AiSettings { profiles: AiProfile[]; use: { context_validation?: string; docker_upgrade?: string } }
+export interface AiSettings { profiles: AiProfile[]; use: { context_validation?: string; docker_upgrade?: string; docker_advice?: string } }
 
 export interface Settings {
   modules: Modules;
@@ -468,3 +472,14 @@ export interface HostFinding {
 }
 /** Manual Wazuh agent id of a host (declaration merging with the Host above). */
 export interface Host { wazuh_agent_id?: string | null }
+
+// ---- 0.11.0 Docker advisor (docs/docker-advice-contract.md)
+export type AdviceSeverity = 'info' | 'low' | 'medium' | 'high';
+export type AdviceCount = Partial<Record<AdviceSeverity, number>>;
+export interface AdviceFinding {
+  id: string; severity: AdviceSeverity; title: string; detail: string;
+  fix: null | { kind: 'pin_tag'; tag: string } | { kind: 'snippet'; yaml: string };
+}
+export interface AdviceAiReview { at: string; model?: string; text: string; suggestions?: { title: string; detail?: string; yaml?: string }[] }
+/** GET /docker/{host_id}/{container}/advice */
+export interface DockerAdviceData { findings: AdviceFinding[]; update_kind?: 'version' | 'migration'; ai: { available: boolean }; ai_review: AdviceAiReview | null }

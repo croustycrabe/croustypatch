@@ -8,6 +8,7 @@ import { useAction, useApi } from '@/lib/hooks';
 import { useI18n } from '@/lib/i18n';
 import type { DockerData, DockerRegistries } from '@/lib/types';
 import { useToast } from '@/lib/toast';
+import { AdviceBadge, DockerAdvice, type AdviceTarget } from './DockerAdvice';
 import { DockerMigration, type MigrationTarget } from './DockerMigration';
 import { Button, Check, Chip, ConfirmDialog, Dialog, Empty, Field, Notice, SearchInput, Select, Spinner, StatCard, Table, Tag } from './ui';
 
@@ -30,6 +31,7 @@ export function DockerList({ hostId }: { hostId?: string }) {
   const [apply, setApply] = useState<DockerData['containers'][number] | null>(null);
   const [ackMajor, setAckMajor] = useState(false);
   const [migrate, setMigrate] = useState<MigrationTarget | null>(null);
+  const [advice, setAdvice] = useState<AdviceTarget | null>(null);
   const [registryId, setRegistryId] = useState('');
   const registries = useApi<DockerRegistries>('/docker/registries');
   const data = useApi<DockerData>(`/docker?updates=${updatesOnly}&newer=${newerOnly}&q=${encodeURIComponent(q)}${hostId ? `&host=${hostId}` : ''}`, { poll: 20000 });
@@ -91,7 +93,7 @@ export function DockerList({ hostId }: { hostId?: string }) {
         {d.containers.map((c) => (
           <tr key={key(c)}>
             {canUpdate && <td>{c.update && !c.open_task && <input type="checkbox" aria-label={c.name} checked={picked.has(key(c))} onChange={(e) => { const n = new Set(picked); if (e.target.checked) n.add(key(c)); else n.delete(key(c)); setPicked(n); }} style={{ accentColor: 'var(--primary)' }} />}</td>}
-            <td className="strong wrap">{c.name}{(c.project || c.service) && <span className="sub">{[c.project, c.service].filter(Boolean).join(' / ')}</span>}</td>
+            <td className="strong wrap">{c.name}{(c.project || c.service) && <span className="sub">{[c.project, c.service].filter(Boolean).join(' / ')}</span>}<AdviceBadge count={c.advice_count} name={c.name} onOpen={() => setAdvice({ host_id: c.host_id, hostname: c.hostname, name: c.name, package: c.package })} /></td>
             {!hostId && <td><Link href={`/host?id=${c.host_id}&tab=docker`}>{c.hostname}</Link></td>}
             <td className="mono wrap">{c.image}<span className="sub">{c.current ? `@${c.current}` : ''}</span></td>
             <td className="wrap">
@@ -113,7 +115,7 @@ export function DockerList({ hostId }: { hostId?: string }) {
                   <Tag tone="warn">{t('docker.suggested')}</Tag> <span className="mono">{tagOf(c.image)} → {c.latest.tag}</span>
                   {c.latest.major && <> <Tag tone="warn">{t('docker.major')}</Tag></>}
                   {c.latest.major && c.latest.same_major && <span className="muted"> {t('docker.same_major', { tag: c.latest.same_major })}</span>}
-                  {!c.open_task && <span style={{ display: 'block', marginTop: 4 }}><Button small onClick={() => setMigrate({ host_id: c.host_id, hostname: c.hostname, name: c.name, package: c.package, image: c.image, suggested: c.latest?.tag ?? null })}>{t('docker.mig.open')}</Button></span>}
+                  {!c.open_task && (c.update_kind === undefined || c.update_kind === 'migration') && <span style={{ display: 'block', marginTop: 4 }}><Button small onClick={() => setMigrate({ host_id: c.host_id, hostname: c.hostname, name: c.name, package: c.package, image: c.image, suggested: c.latest?.tag ?? null })}>{t('docker.mig.open')}</Button></span>}
                   {c.open_task ? null : c.latest.apply?.mode === 'file' ? (
                     canUpdate && <span style={{ display: 'block', marginTop: 4 }}><Button small icon={<ArrowCircleUp size={14} weight="bold" />} disabled={act.pending} onClick={() => { act.clearError(); setAckMajor(false); setRegistryId(''); setApply(c); }}>{t('docker.apply.button', { tag: c.latest.tag })}</Button></span>
                   ) : (
@@ -121,6 +123,7 @@ export function DockerList({ hostId }: { hostId?: string }) {
                       {c.latest.apply?.mode === 'manual' ? t('docker.apply.manual', { reason: c.latest.apply.reason ?? '' }) : t('docker.apply.old_agent')} {t('docker.suggest.how')} <span className="mono">{withTag(c.image, c.latest.tag)}</span>
                     </span>
                   )}
+                  {!c.open_task && c.update_kind === 'version' && can('docker:shell') && <span style={{ display: 'block', marginTop: 4 }}><Button small variant="ghost" title={t('docker.advanced.tip')} onClick={() => setMigrate({ host_id: c.host_id, hostname: c.hostname, name: c.name, package: c.package, image: c.image, suggested: c.latest?.tag ?? null })}>{t('docker.advanced')}</Button></span>}
                 </span>
               )}
             </td>
@@ -164,6 +167,7 @@ export function DockerList({ hostId }: { hostId?: string }) {
           </div>
         )}
       </Dialog>
+      <DockerAdvice target={advice} onClose={() => setAdvice(null)} onChanged={() => data.reload()} />
       <DockerMigration target={migrate} onClose={() => setMigrate(null)} onDone={() => data.reload()} />
       <ConfirmDialog message={confirm ? t('docker.confirm', { n: confirm.length }) : null} onNo={() => setConfirm(null)} onYes={() => { if (confirm) void update(confirm); }} />
     </div>
