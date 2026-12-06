@@ -3,6 +3,28 @@
 All notable changes to CroustyPatch. Versions follow the server, agent and desktop app, which are released together.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.11.0]
+
+### Added
+- **AI profiles**: Settings > AI holds several named endpoints, each *simple* (context validation) or *complex* (Docker
+  upgrade plans), with a per-use selector and a test button per profile. A previous single endpoint becomes one profile.
+- **Two-factor authentication (TOTP)** for local accounts: enrolment with QR code and recovery codes in Account, admin
+  reset in Users, optional "require 2FA" setting. SSO accounts are exempt.
+- **Roles page** with a permission matrix (served by the server so it never drifts from the checks) and a machine-group
+  scope editor.
+- **Roles scoped to machine groups**: a role sees only the machines of the groups it was granted (read or write);
+  hidden machines answer 404. Enforced on hosts, tasks, packages, Docker, app portal, audit, reports, dashboard, MCP.
+- **Wazuh integration** (Wazuh 4.8+ indexer): vulnerability findings per machine, shown on the host page and fed to the
+  risk assessment; manual agent override and unmatched-agent list. Tested against a mock indexer only. See `docs/wazuh.md`.
+- **Built-in severity** (none/low/medium/high/critical) on every pending package, from the security flag, known CVEs
+  and Wazuh findings, using the same thresholds as the planner. Works without any EDR.
+
+### Removed
+- The **Vulnerabilities** page and menu (the data, API, waivers and planner inputs stay). `/vulnerabilities` redirects.
+
+### Migrations
+- 000020 (TOTP columns on users), 000021 (role group scope), 000022 (host findings, hosts.wazuh_agent_id). All additive.
+
 ## [0.10.3]
 
 ### Fixed

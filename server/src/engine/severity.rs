@@ -89,3 +89,23 @@ pub fn cve_ids(cves: &serde_json::Value) -> Vec<&str> {
 pub fn row_severity(is_security: bool, cves: &serde_json::Value, known: &HashMap<String, CveFacts>, extra: &[CveFacts]) -> Severity {
     classify_cves(is_security, cve_ids(cves).into_iter().filter_map(|id| known.get(id).copied()).chain(extra.iter().copied()))
 }
+
+/// Wazuh findings (`host_findings`) of the given hosts as extra CVE inputs, keyed by (host, package name). The
+/// exploited flag comes from the `vulnerabilities` table; a finding without a score takes the table's score.
+pub fn finding_facts(c: &mut PgConnection, host_ids: &[uuid::Uuid]) -> ApiResult<HashMap<(uuid::Uuid, String), Vec<CveFacts>>> {
+    use crate::schema::host_findings;
+    if host_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(uuid::Uuid, String, String, Option<f64>)> = host_findings::table
+        .filter(host_findings::host_id.eq_any(host_ids))
+        .select((host_findings::host_id, host_findings::package, host_findings::cve_id, host_findings::cvss))
+        .load(c)?;
+    let known = load_facts(c, rows.iter().map(|r| r.2.clone()).collect())?;
+    let mut out: HashMap<(uuid::Uuid, String), Vec<CveFacts>> = HashMap::new();
+    for (host, pkg, cve, f_cvss) in rows {
+        let k = known.get(&cve).copied().unwrap_or_default();
+        out.entry((host, pkg)).or_default().push(CveFacts { cvss: f_cvss.or(k.cvss), exploited: k.exploited });
+    }
+    Ok(out)
+}

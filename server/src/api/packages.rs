@@ -90,11 +90,12 @@ pub async fn list_packages(state: web::Data<AppState>, user: AuthUser, q: web::Q
             if scoped {
                 pq = pq.filter(host_packages::host_id.eq_any(visible2));
             }
-            let pending: Vec<(String, String, bool, Value)> = pq.select((host_packages::name, host_packages::source, host_packages::is_security, host_packages::cves)).load(c)?;
+            let pending: Vec<(String, String, bool, Value, Uuid)> = pq.select((host_packages::name, host_packages::source, host_packages::is_security, host_packages::cves, host_packages::host_id)).load(c)?;
+            let wz = severity::finding_facts(c, &pending.iter().map(|p| p.4).collect::<HashSet<_>>().into_iter().collect::<Vec<_>>())?;
             let facts = severity::load_facts(c, pending.iter().flat_map(|p| severity::cve_ids(&p.3).into_iter().map(str::to_owned)).collect::<HashSet<_>>())?;
             let mut sev: HashMap<(String, String), Severity> = HashMap::new();
-            for (name, source, is_sec, cves) in &pending {
-                let s = severity::row_severity(*is_sec, cves, &facts, &[]);
+            for (name, source, is_sec, cves, host_id) in &pending {
+                let s = severity::row_severity(*is_sec, cves, &facts, wz.get(&(*host_id, name.clone())).map(Vec::as_slice).unwrap_or(&[]));
                 let e = sev.entry((name.clone(), source.clone())).or_insert(Severity::None);
                 *e = (*e).max(s);
             }
@@ -138,9 +139,10 @@ pub async fn package_hosts(state: web::Data<AppState>, user: AuthUser, path: web
                 .select((hosts::id, hosts::hostname, host_packages::version, host_packages::candidate, host_packages::is_security, host_packages::cves))
                 .load(c)?;
             let facts = severity::load_facts(c, r.iter().filter(|x| x.3.is_some()).flat_map(|x| severity::cve_ids(&x.5).into_iter().map(str::to_owned)).collect::<HashSet<_>>())?;
+            let wz = severity::finding_facts(c, &r.iter().map(|x| x.0).collect::<Vec<_>>())?;
             Ok(r.into_iter()
                 .map(|(host_id, hostname, version, candidate, is_security, cves)| {
-                    let severity = if candidate.is_some() { severity::row_severity(is_security, &cves, &facts, &[]) } else { Severity::None };
+                    let severity = if candidate.is_some() { severity::row_severity(is_security, &cves, &facts, wz.get(&(host_id, name.clone())).map(Vec::as_slice).unwrap_or(&[])) } else { Severity::None };
                     PackageHost { host_id, hostname, version, candidate, is_security, cves, severity }
                 })
                 .collect())

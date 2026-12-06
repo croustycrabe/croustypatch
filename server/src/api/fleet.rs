@@ -93,10 +93,11 @@ pub async fn get_host(state: web::Data<AppState>, user: AuthUser, path: web::Pat
             let packages: Vec<HostPackage> = host_packages::table.filter(host_packages::host_id.eq(id)).order((host_packages::candidate.is_null().asc(), host_packages::is_security.desc(), host_packages::name.asc())).select(HostPackage::as_select()).load(c)?;
             // each row carries its built-in `severity` (a package with no pending update is "none")
             let facts = severity::load_facts(c, packages.iter().filter(|p| p.candidate.is_some()).flat_map(|p| severity::cve_ids(&p.cves).into_iter().map(str::to_owned)).collect())?;
+            let wz = severity::finding_facts(c, &[id])?;
             let packages: Vec<serde_json::Value> = packages
                 .iter()
                 .map(|p| {
-                    let sev = if p.candidate.is_some() { severity::row_severity(p.is_security, &p.cves, &facts, &[]) } else { Severity::None };
+                    let sev = if p.candidate.is_some() { severity::row_severity(p.is_security, &p.cves, &facts, wz.get(&(id, p.name.clone())).map(Vec::as_slice).unwrap_or(&[])) } else { Severity::None };
                     let mut v = serde_json::to_value(p).unwrap_or_default();
                     v["severity"] = json!(sev);
                     v
