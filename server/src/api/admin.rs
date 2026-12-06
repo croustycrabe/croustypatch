@@ -17,8 +17,24 @@ use uuid::Uuid;
 
 pub async fn list_users(state: web::Data<AppState>, user: AuthUser) -> ApiResult<HttpResponse> {
     user.require("users:read")?;
-    let rows: Vec<User> = state.db(|c| Ok(users::table.order(users::username.asc()).select(User::as_select()).load(c)?)).await?;
-    Ok(HttpResponse::Ok().json(rows))
+    let (rows, mfa): (Vec<User>, std::collections::HashMap<Uuid, bool>) = state
+        .db(|c| {
+            let rows: Vec<User> = users::table.order(users::username.asc()).select(User::as_select()).load(c)?;
+            let mfa: Vec<(Uuid, bool)> = users::table.select((users::id, users::totp_enabled)).load(c)?;
+            Ok((rows, mfa.into_iter().collect()))
+        })
+        .await?;
+    // `two_factor` is added next to the row so the `User` model (shared with other screens) stays unchanged.
+    let out: Vec<Value> = rows
+        .into_iter()
+        .map(|u| {
+            let tf = mfa.get(&u.id).copied().unwrap_or(false);
+            let mut v = serde_json::to_value(&u).unwrap_or_default();
+            v["two_factor"] = json!(tf);
+            v
+        })
+        .collect();
+    Ok(HttpResponse::Ok().json(out))
 }
 
 #[derive(Deserialize)]
@@ -225,7 +241,7 @@ pub async fn delete_role(state: web::Data<AppState>, user: AuthUser, path: web::
 
 /// Settings whose value is encrypted at rest and never returned in clear.
 const SECRET_KEYS: &[&str] = &["ai"];
-const KNOWN_KEYS: &[&str] = &["modules", "ai", "connectivity", "agent", "isolation"];
+const KNOWN_KEYS: &[&str] = &["modules", "ai", "connectivity", "agent", "isolation", "security"];
 
 pub fn default_setting(key: &str) -> Value {
     match key {
@@ -233,6 +249,7 @@ pub fn default_setting(key: &str) -> Value {
         "ai" => json!({ "enabled": false, "provider": "openai_compatible", "base_url": "", "model": "", "api_key": "" }),
         "connectivity" => json!({ "mode": "connected" }),
         "agent" => json!({ "heartbeat_secs": 60 }),
+        "security" => json!({ "require_2fa": false }),
         "isolation" => serde_json::to_value(croustypatch_common::protocol::IsolationSettings::default()).unwrap_or_default(),
         _ => json!({}),
     }
@@ -348,6 +365,11 @@ fn validate_setting(key: &str, v: &Value) -> ApiResult<()> {
             }
             if let Some(bad) = iso.ssh_sources.iter().find(|s| croustypatch_common::protocol::parse_cidr(s).is_none()) {
                 return Err(ApiError::bad(format!("not an address or network: {bad} (e.g. 10.0.10.0/24)")));
+            }
+        }
+        "security" => {
+            if !v.get("require_2fa").is_some_and(|b| b.is_boolean()) {
+                return Err(ApiError::bad("require_2fa must be a boolean"));
             }
         }
         "agent" => {

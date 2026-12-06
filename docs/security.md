@@ -54,6 +54,30 @@ The agent re-checks that the new reference is the running one with another tag, 
 without doubt, keeps the original for the rollback and leaves any file that changed since alone. A major version needs an
 explicit confirmation. See `modules.md`.
 
+## Two-factor authentication (0.11)
+
+Local accounts can enable TOTP (RFC 6238: HMAC-SHA1, 6 digits, 30 s; works with Google Authenticator, Aegis, 2FAS,
+Authy). The secret is sealed with the master key (AES-256-GCM, `users.totp_secret`), recovery codes are kept as
+HMAC-SHA256 hashes under a key derived from the master key, and the last accepted time-step is stored so a code works
+once (replay protection). One step of clock drift either way is accepted.
+
+- **Login.** `POST /auth/login` with a correct password answers `{ "mfa_required": true, "mfa_token": ... }` instead of a
+  session when the account has 2FA. The token is a 5-minute JWT with issuer `mfa`; it is not a session and the API
+  rejects it everywhere else. `POST /auth/login/2fa { mfa_token, code }` (a TOTP code or a recovery code) sets the
+  session cookie. Wrong codes count against `failed_logins` like wrong passwords (5 failures lock the account for 15
+  minutes); the counter is only reset once both factors passed.
+- **Enrolment (Account page).** `POST /auth/2fa/setup { password }` returns the secret and the `otpauth://` URI (the UI
+  draws the QR code in the browser), `POST /auth/2fa/enable { code }` confirms and returns 10 recovery codes, shown once.
+  `POST /auth/2fa/disable { password, code }` turns it off; `GET /auth/2fa` gives the status.
+- **Admin.** `DELETE /users/{id}/2fa` (permission `users:write`) disables a user's 2FA (lost phone). The Users page shows
+  the status per account.
+- **Policy.** Setting `security.require_2fa` (off by default, Users page switch, `settings:write`): local accounts without
+  2FA are sent to `/two-factor/` right after sign-in and every other call of their browser session answers 403
+  "two-factor enrollment required" until they enrol (same pattern as `must_change_password`). Single sign-on accounts
+  are exempt (their identity provider handles MFA). Personal API tokens (`cpat_`) are not affected.
+- **Audit.** `auth.password_ok_2fa_pending`, `auth.2fa_failed` (with a reason), `auth.2fa_setup_started`,
+  `auth.2fa_enabled`, `auth.2fa_disabled`, `auth.2fa_recovery_used`, `user.2fa_reset`.
+
 ## Known limits
 
 - The server → PostgreSQL link is not TLS-protected (the client library is compiled without OpenSSL). Keep it on a private network or a unix socket.

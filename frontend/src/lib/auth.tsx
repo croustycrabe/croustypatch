@@ -1,7 +1,7 @@
 'use client';
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { allows, api, ApiError, setUnauthorizedHandler } from './api';
-import type { Me, Modules } from './types';
+import type { Me, MfaChallenge, Modules } from './types';
 
 interface AuthCtx {
   me: Me | null;
@@ -9,7 +9,10 @@ interface AuthCtx {
   booting: boolean;
   modules: Modules | null;
   can: (perm: string) => boolean;
-  login: (username: string, password: string) => Promise<Me>;
+  /** Resolves with the session, or with a challenge when the account has two-factor authentication. */
+  login: (username: string, password: string) => Promise<Me | MfaChallenge>;
+  /** Second sign-in step: the challenge token plus a TOTP or recovery code. */
+  verify2fa: (mfaToken: string, code: string) => Promise<Me>;
   logout: () => Promise<void>;
   refresh: () => Promise<void>;
 }
@@ -50,7 +53,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const login = useCallback(
     async (username: string, password: string) => {
-      const m = await api<Me>('POST', '/auth/login', { username, password });
+      const m = await api<Me | MfaChallenge>('POST', '/auth/login', { username, password });
+      if ('mfa_required' in m) return m;
+      setMe(m);
+      if (!m.must_change_password) void loadModules();
+      return m;
+    },
+    [loadModules],
+  );
+
+  const verify2fa = useCallback(
+    async (mfaToken: string, code: string) => {
+      const m = await api<Me>('POST', '/auth/login/2fa', { mfa_token: mfaToken, code });
       setMe(m);
       if (!m.must_change_password) void loadModules();
       return m;
@@ -67,7 +81,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const value = useMemo<AuthCtx>(() => ({ me, booting, modules, can: (p) => (me ? allows(me.permissions, p) : false), login, logout, refresh }), [me, booting, modules, login, logout, refresh]);
+  const value = useMemo<AuthCtx>(() => ({ me, booting, modules, can: (p) => (me ? allows(me.permissions, p) : false), login, verify2fa, logout, refresh }), [me, booting, modules, login, verify2fa, logout, refresh]);
   return <Auth.Provider value={value}>{children}</Auth.Provider>;
 }
 

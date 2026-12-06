@@ -9,6 +9,32 @@ export interface Me {
   language: Lang;
   must_change_password: boolean;
   email?: string | null;
+  /** two-factor authentication is on for this account */
+  two_factor?: boolean;
+  /** false for single sign-on accounts (their identity provider handles MFA) */
+  two_factor_available?: boolean;
+  /** security.require_2fa is on and this account has not enrolled yet: the UI sends it to /two-factor/ */
+  mfa_enroll_required?: boolean;
+}
+
+/** POST /auth/login answers this instead of a session when the account has 2FA. */
+export interface MfaChallenge {
+  mfa_required: true;
+  mfa_token: string;
+}
+
+export interface TwoFactorStatus {
+  available: boolean;
+  enabled: boolean;
+  pending: boolean;
+  recovery_remaining: number;
+  required: boolean;
+}
+
+export interface TwoFactorSetup {
+  secret: string;
+  uri: string;
+  issuer: string;
 }
 
 export interface Host {
@@ -290,6 +316,7 @@ export interface UserRow {
   is_fallback_admin: boolean;
   disabled: boolean;
   must_change_password: boolean;
+  two_factor?: boolean;
   last_login_at: string | null;
 }
 
@@ -333,6 +360,7 @@ export interface Settings {
   ai: { enabled: boolean; provider: string; base_url: string; model: string; api_key: string; api_key_set?: boolean };
   connectivity: { mode: 'connected' | 'air_gapped' };
   agent: { heartbeat_secs: number };
+  security: { require_2fa: boolean };
   /** What stays reachable while a host is isolated, besides the server. */
   isolation: { keep_ssh: boolean; ssh_port: number; ssh_sources: string[] };
 }
