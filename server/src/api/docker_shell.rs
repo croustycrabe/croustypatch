@@ -75,7 +75,7 @@ fn load(c: &mut PgConnection, host: Uuid, name: &str, to: Option<String>) -> Api
 }
 
 fn ai_config(c: &mut PgConnection, st: &AppState) -> Option<crate::ai::AiConfig> {
-    crate::api::admin::load_setting(c, st, "ai").ok().and_then(|v| crate::ai::AiConfig::from_setting(&v))
+    crate::api::admin::load_setting(c, st, "ai").ok().and_then(|v| crate::ai::AiConfig::for_use(&v, crate::ai::UseCase::DockerUpgrade))
 }
 
 /// GET /docker/migration — the templates for one container, and whether this user, this host and this server can run them.

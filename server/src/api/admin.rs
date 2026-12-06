@@ -230,7 +230,7 @@ const KNOWN_KEYS: &[&str] = &["modules", "ai", "connectivity", "agent", "isolati
 pub fn default_setting(key: &str) -> Value {
     match key {
         "modules" => json!({ "docker": false, "helper_script": false, "portal": false, "portal_updates": false, "notifications": false, "eco": true }),
-        "ai" => json!({ "enabled": false, "provider": "openai_compatible", "base_url": "", "model": "", "api_key": "" }),
+        "ai" => json!({ "profiles": [], "use": {} }),
         "connectivity" => json!({ "mode": "connected" }),
         "agent" => json!({ "heartbeat_secs": 60 }),
         "isolation" => serde_json::to_value(croustypatch_common::protocol::IsolationSettings::default()).unwrap_or_default(),
@@ -243,21 +243,23 @@ pub fn load_setting(c: &mut PgConnection, state: &AppState, key: &str) -> ApiRes
     let row: Option<(Value, bool)> = settings::table.find(key).select((settings::value, settings::encrypted)).first(c).optional()?;
     match row {
         None => Ok(default_setting(key)),
-        Some((v, false)) => Ok(v),
+        Some((v, false)) => Ok(if key == "ai" { crate::ai::normalize_setting(&v) } else { v }),
         Some((v, true)) => {
             let ct = v.get("ct").and_then(|x| x.as_str()).ok_or_else(|| ApiError::internal("malformed encrypted setting"))?;
             let plain = state.master.decrypt_string(ct).map_err(ApiError::internal)?;
-            serde_json::from_str(&plain).map_err(ApiError::internal)
+            serde_json::from_str(&plain).map_err(ApiError::internal).map(|v| if key == "ai" { crate::ai::normalize_setting(&v) } else { v })
         }
     }
 }
 
 fn mask(key: &str, mut v: Value) -> Value {
     if key == "ai" {
-        if let Some(o) = v.as_object_mut() {
-            let set = o.get("api_key").and_then(|k| k.as_str()).is_some_and(|k| !k.is_empty());
-            o.insert("api_key".into(), json!(""));
-            o.insert("api_key_set".into(), json!(set));
+        for p in v.get_mut("profiles").and_then(|p| p.as_array_mut()).into_iter().flatten() {
+            if let Some(o) = p.as_object_mut() {
+                let set = o.get("api_key").and_then(|k| k.as_str()).is_some_and(|k| !k.is_empty());
+                o.insert("api_key".into(), json!(""));
+                o.insert("api_key_set".into(), json!(set));
+            }
         }
     }
     v
@@ -303,13 +305,18 @@ pub async fn put_setting(state: web::Data<AppState>, user: AuthUser, path: web::
             // offline mode and the Docker module need a local registry (Settings > Docker registries)
             crate::docker_registry::check_setting_change(c, &key, &value)?;
             // An empty api_key in an update means "keep the stored one".
+            // Per profile, matched by id. A legacy-shaped body is migrated first.
             if key == "ai" {
-                let kept = value.get("api_key").and_then(|k| k.as_str()).is_none_or(str::is_empty);
-                if kept {
-                    let old = load_setting(c, &st, "ai")?;
-                    value["api_key"] = old.get("api_key").cloned().unwrap_or(json!(""));
+                value = crate::ai::normalize_setting(&value);
+                let old = load_setting(c, &st, "ai")?;
+                for p in value["profiles"].as_array_mut().into_iter().flatten() {
+                    let kept = p.get("api_key").and_then(|k| k.as_str()).is_none_or(str::is_empty);
+                    if kept {
+                        let prev = old["profiles"].as_array().and_then(|a| a.iter().find(|o| o["id"] == p["id"])).and_then(|o| o.get("api_key")).cloned();
+                        p["api_key"] = prev.unwrap_or(json!(""));
+                    }
+                    p.as_object_mut().map(|o| o.remove("api_key_set"));
                 }
-                value.as_object_mut().map(|o| o.remove("api_key_set"));
             }
             let encrypted = SECRET_KEYS.contains(&key.as_str());
             let stored = if encrypted { json!({ "ct": st.master.encrypt(value.to_string().as_bytes()) }) } else { value.clone() };
@@ -338,6 +345,34 @@ fn validate_setting(key: &str, v: &Value) -> ApiResult<()> {
             let o = v.as_object().unwrap();
             if o.values().any(|x| !x.is_boolean()) {
                 return Err(ApiError::bad("module flags must be booleans"));
+            }
+        }
+        "ai" => {
+            let n = crate::ai::normalize_setting(v);
+            let ps = n["profiles"].as_array().cloned().unwrap_or_default();
+            if ps.len() > 20 {
+                return Err(ApiError::bad("at most 20 AI profiles"));
+            }
+            let mut ids = std::collections::HashSet::new();
+            for p in &ps {
+                let id = p["id"].as_str().unwrap_or("");
+                if !ids.insert(id.to_string()) {
+                    return Err(ApiError::bad("AI profile ids must be unique"));
+                }
+                if p["name"].as_str().is_none_or(|n| n.trim().is_empty() || n.len() > 80) {
+                    return Err(ApiError::bad("each AI profile needs a name (80 characters at most)"));
+                }
+                if p.get("enabled").is_some_and(|e| !e.is_boolean()) {
+                    return Err(ApiError::bad("AI profile `enabled` must be a boolean"));
+                }
+                if p["enabled"] == json!(true) && (p["base_url"].as_str().is_none_or(|u| !(u.starts_with("http://") || u.starts_with("https://"))) || p["model"].as_str().is_none_or(|m| m.trim().is_empty())) {
+                    return Err(ApiError::bad("an enabled AI profile needs an http(s) base_url and a model"));
+                }
+            }
+            if let Some(m) = n["use"].as_object() {
+                if m.values().any(|id| !ids.contains(id.as_str().unwrap_or(""))) {
+                    return Err(ApiError::bad("`use` refers to an unknown AI profile"));
+                }
             }
         }
         "connectivity" => super::one_of("mode", v.get("mode").and_then(|m| m.as_str()).unwrap_or(""), &["connected", "air_gapped"])?,

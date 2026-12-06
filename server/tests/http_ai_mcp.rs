@@ -186,3 +186,46 @@ async fn mcp_runs_as_the_token_owner_and_patch_requests_wait_for_approval() {
     let (st, _) = call(&app, TestRequest::post().uri("/api/v1/mcp").insert_header(("authorization", "Bearer cpat_forged")).set_json(json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }))).await;
     assert_eq!(st, 401);
 }
+
+#[actix_web::test]
+async fn ai_profiles_keep_their_keys_secret_migrate_the_legacy_shape_and_test_one_by_one() {
+    let db = support::TestDb::new();
+    let app = app(&db).await;
+    let ck = admin(&app).await;
+    let (url_a, mut rx_a) = fake_llm("{\"contextual_risk\": \"High\", \"rationale\": [\"a\"], \"confidence\": 0.9}").await;
+    let (url_b, mut rx_b) = fake_llm("{\"contextual_risk\": \"Low\", \"rationale\": [\"b\"], \"confidence\": 0.9}").await;
+    let put = |v: Value| TestRequest::put().uri("/api/v1/settings/ai").cookie(ck.clone()).set_json(v);
+
+    // the legacy shape is still accepted and becomes one profile used for both use-cases; its key is never returned
+    let (st, _) = call(&app, put(json!({ "enabled": true, "base_url": url_a, "model": "old", "api_key": "legacy-secret" }))).await;
+    assert!(st.is_success(), "{st}");
+    let (_, s) = call(&app, TestRequest::get().uri("/api/v1/settings").cookie(ck.clone())).await;
+    let ai_s = &s["ai"];
+    assert_eq!((ai_s["profiles"].as_array().unwrap().len(), ai_s["use"]["docker_upgrade"].clone(), ai_s["profiles"][0]["api_key"].clone(), ai_s["profiles"][0]["api_key_set"].clone()), (1, json!("default"), json!(""), json!(true)), "{ai_s}");
+    assert!(!s.to_string().contains("legacy-secret"));
+
+    // two profiles; an empty key keeps the stored one (matched by id), a new key replaces it
+    let body = json!({ "profiles": [
+        { "id": "default", "name": "cheap", "tier": "simple", "base_url": url_a, "model": "small", "api_key": "", "enabled": true },
+        { "id": "big", "name": "big", "tier": "complex", "base_url": url_b, "model": "large", "api_key": "big-secret", "enabled": true },
+    ], "use": { "context_validation": "default" } });
+    let (st, _) = call(&app, put(body.clone())).await;
+    assert!(st.is_success(), "{st}");
+    let (st, r) = call(&app, TestRequest::post().uri("/api/v1/ai/test").cookie(ck.clone()).set_json(json!({ "profile": "big" }))).await;
+    assert_eq!((st.as_u16(), r["ok"].clone(), r["contextual_risk"].clone(), r["model"].clone()), (200, json!(true), json!("Low"), json!("large")), "{r}");
+    assert_eq!(rx_b.recv().await.unwrap()["model"], json!("large"));
+    let (_, r) = call(&app, TestRequest::post().uri("/api/v1/ai/test").cookie(ck.clone())).await;
+    assert_eq!(r["model"], json!("small"), "no profile given: the one serving context validation");
+    assert_eq!(rx_a.recv().await.unwrap()["model"], json!("small"));
+    let (_, s) = call(&app, TestRequest::get().uri("/api/v1/settings").cookie(ck.clone())).await;
+    assert_eq!((s["ai"]["profiles"][0]["api_key_set"].clone(), s["ai"]["profiles"][1]["api_key_set"].clone(), s["ai"]["profiles"][1]["api_key"].clone()), (json!(true), json!(true), json!("")));
+    assert!(!s.to_string().contains("secret"));
+
+    // validation and unknown profiles
+    let mut bad = body.clone();
+    bad["use"] = json!({ "docker_upgrade": "nope" });
+    let (st, _) = call(&app, put(bad)).await;
+    assert_eq!(st, 400, "use must point at a known profile");
+    let (st, _) = call(&app, TestRequest::post().uri("/api/v1/ai/test").cookie(ck.clone()).set_json(json!({ "profile": "nope" }))).await;
+    assert_eq!(st, 409);
+}
