@@ -1,5 +1,5 @@
 'use client';
-import { Bell, Cube, ClipboardText, Scroll, SquaresFour, Gear, HardDrives, House, Key, List, ListChecks, MagnifyingGlass, Package, Scales, ShieldCheck, ShieldWarning, SignOut, UserGear, UsersThree, Lock, Sun, Moon, type Icon } from '@phosphor-icons/react';
+import { Bell, Cube, ClipboardText, Scroll, SquaresFour, Gear, HardDrives, House, Key, List, ListChecks, MagnifyingGlass, Package, Scales, ShieldCheck, SignOut, UserGear, UsersThree, Lock, Sun, Moon, type Icon } from '@phosphor-icons/react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -31,7 +31,6 @@ export const NAV_GROUPS: { label: MessageKey; items: NavItem[] }[] = [
       { href: '/tasks', key: 'nav.tasks', perm: 'tasks:read', icon: ListChecks },
       { href: '/policies', key: 'nav.policies', perm: 'policies:read', icon: ShieldCheck },
       { href: '/waivers', key: 'nav.waivers', perm: 'waivers:read', icon: Scales },
-      { href: '/vulnerabilities', key: 'nav.vulns', perm: 'vulnerabilities:read', icon: ShieldWarning },
     ],
   },
   {
@@ -46,6 +45,7 @@ export const NAV_GROUPS: { label: MessageKey; items: NavItem[] }[] = [
       { href: '/audit', key: 'nav.audit', perm: 'audit:read', icon: ClipboardText },
       { href: '/logs', key: 'nav.logs', perm: 'audit:read', icon: Scroll },
       { href: '/users', key: 'nav.users', perm: 'users:read', icon: UserGear },
+      { href: '/roles', key: 'nav.roles', perm: 'roles:read', icon: ShieldCheck },
       { href: '/notifications', key: 'nav.notifications', perm: 'settings:read', icon: Bell },
       { href: '/settings', key: 'nav.settings', perm: 'settings:read', icon: Gear },
     ],
@@ -326,9 +326,10 @@ export function Shell({ children }: { children: ReactNode }) {
     if (booting) return;
     if (!me) router.replace('/login/');
     else if (me.must_change_password) router.replace('/password/');
+    else if (me.mfa_enroll_required) router.replace('/two-factor/');
   }, [booting, me, router]);
 
-  if (booting || !me || me.must_change_password) {
+  if (booting || !me || me.must_change_password || me.mfa_enroll_required) {
     return <div className="content"><Spinner /></div>;
   }
   return (

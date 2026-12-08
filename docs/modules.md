@@ -184,6 +184,24 @@ a window with **prebuilt command lines** for its kind of software, editable, run
   nothing is deleted, and the rollback lines put both back. Without a compose file the agent can read, a database
   template comes in two parts around the change of image, which the person makes in the tool that manages the stack.
   Tested on a real Docker daemon: PostgreSQL 16 to 17 with its data, then the rollback.
+- **What the PostgreSQL templates decide** (`docker_migration::pg_move`, 0.10.1): the major version is read from the
+  tag (`17-alpine`, `17.6.1.136`, `16-vectorchord1.1.1`, or `pg16` in TimescaleDB's). *Same major*: the data directory
+  is not touched, the template (`db-update`) only backs up, changes the image and starts it. *Another major*: dump,
+  new data directory, restore (`db-migrate`). *Target 18 or later* (from an older major): those images keep their data
+  in `/var/lib/postgresql/<major>/…` and refuse a mount on `/var/lib/postgresql/data` ("unused mount/volume"), so the
+  compose edit also moves the mount to `/var/lib/postgresql` (short and long syntax) and refuses, restoring the file,
+  when it does not find exactly one such mount. *Supabase's* `supabase/postgres` image across majors: no dump and
+  restore (its roles, extensions and init scripts are not recreated by a restore), only the read-only look and an
+  explanation. The wait step gives up early, with the container's logs, when it keeps restarting. The API returns
+  `advice` (what to know before using the templates) next to them.
+- **Automatic rollback** (agents 0.10.1, capability `docker_shell_rollback`): the templates mark the first step that
+  changes something (`rollback_from`). When a step fails at or after it, the agent runs the rollback steps itself (old
+  data directory and compose file back, old image started) and says so in the task message; a failure before it rolls
+  nothing back, since nothing changed. A rollback that fails says so and points at the `.pre-upgrade` copies. The window
+  sends the rollback only for steps that still match the template (not once steps were added, removed or moved), and
+  only to agents that can run it.
+- **Status on the Docker page:** a container with a console run open (queued, sent or running) shows *updating*, like
+  one being updated from the page.
 - **Running** (`POST /api/v1/docker/shell`): the steps run one after the other as root with `sh -c` (capability
   `docker_shell`, agents 0.10+, an older one gets a 409), stop at the first one that fails, and the log (each step's
   output, head and tail when long) follows in the window; a heartbeat every minute keeps a long dump from looking like a

@@ -92,7 +92,10 @@ pub mod capability {
     pub const DOCKER_RETAG: &str = "docker_retag";
     /// Runs the migration console's steps (`CommandAction::DockerShell`).
     pub const DOCKER_SHELL: &str = "docker_shell";
-    pub const ALL: &[&str] = &[SETTINGS, APP_COMMAND, SELF_UPDATE, DOCKER_RETAG, DOCKER_SHELL];
+    /// Runs the console's rollback steps by itself when a step fails after the first change (`DockerShell::rollback`).
+    /// An agent without it ignores them and leaves the container as the failed step left it.
+    pub const DOCKER_SHELL_ROLLBACK: &str = "docker_shell_rollback";
+    pub const ALL: &[&str] = &[SETTINGS, APP_COMMAND, SELF_UPDATE, DOCKER_RETAG, DOCKER_SHELL, DOCKER_SHELL_ROLLBACK];
 }
 
 /// Optional features switched on per host by the server (Hosts > host > Modules).
@@ -307,6 +310,10 @@ pub enum ServerMessage {
     Command(SignedCommand),
     /// Ask for a fresh inventory right away.
     Ping,
+    /// Sent every 30 s next to the WebSocket ping, as a text frame: some reverse proxies relay only data frames and
+    /// swallow control frames, so the agent would see a silent tunnel and reconnect every 90 s. Agents before 0.10.2
+    /// log it as an unreadable message and ignore it (it still counts as a frame from the server).
+    Keepalive,
 }
 
 /// Server-signed command envelope. `payload` is the exact JSON text that was signed.
@@ -383,6 +390,14 @@ pub enum CommandAction {
         /// Who wrote the steps: `manual` (templates and edits) or `ai` (a draft the person reviewed).
         #[serde(default)]
         source: String,
+        /// What puts things back (agents with `capability::DOCKER_SHELL_ROLLBACK`): run by the agent, in this order,
+        /// when a step fails at or after `rollback_from`. Empty: nothing runs by itself.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rollback: Vec<ShellStep>,
+        /// Index (from 0) of the first step that changes anything (stops the container, moves data, edits a file).
+        /// A step that fails before it left everything as it was, so nothing is rolled back.
+        #[serde(default)]
+        rollback_from: usize,
     },
 }
 

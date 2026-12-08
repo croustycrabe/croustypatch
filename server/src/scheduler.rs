@@ -33,6 +33,9 @@ pub fn spawn(state: web::Data<AppState>) {
                     Err(e) => tracing::warn!(error = ?e, "planner failed"),
                 }
             }
+            // The Wazuh sync can take a while: it runs on its own task, one at a time.
+            let st = state.clone();
+            actix_web::rt::spawn(async move { crate::integrations::wazuh::tick(&st).await });
             for host in state.hub.connected_hosts() {
                 gateway::push_pending(&state, host).await;
             }
@@ -42,7 +45,7 @@ pub fn spawn(state: web::Data<AppState>) {
 
 fn plan_all(c: &mut PgConnection, state: &AppState) -> ApiResult<usize> {
     let now = Utc::now();
-    let ai = crate::api::admin::load_setting(c, state, "ai").ok().and_then(|v| crate::ai::AiConfig::from_setting(&v)).map(crate::ai::Provider);
+    let ai = crate::api::admin::load_setting(c, state, "ai").ok().and_then(|v| crate::ai::AiConfig::for_use(&v, crate::ai::UseCase::ContextValidation)).map(crate::ai::Provider);
     let ids: Vec<Uuid> = host_packages::table.filter(host_packages::candidate.is_not_null()).select(host_packages::host_id).distinct().load(c)?;
     let mut created = 0;
     for id in ids {

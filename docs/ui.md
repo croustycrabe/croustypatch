@@ -16,6 +16,13 @@ Panels: fleet status, **update status**, **patching** (next patch days with thei
 and a warning for machines no policy covers), **fleet resources**, packages most behind, vulnerabilities, systems, activity, app center.
 A layout saved before the tiles existed keeps its panels and gets the five original tiles back at the top; the new ones start hidden.
 
+**Vulnerabilities (0.11.0):** the dedicated page and menu entry are gone; `/vulnerabilities` redirects to the dashboard
+(client-side redirect page, the app is a static export). The API, waivers, planner, dashboard counters and MCP are
+unchanged. What the page showed now lives on the package lists as a **severity badge** (`none|low|medium|high|critical`,
+from `engine/severity.rs`: exploited or CVSS >= 9 critical, >= 7 high, >= 4 medium, > 0 low, a security update with no
+scored CVE medium, anything else "update"). It is served as `severity` on `GET /packages`, `GET /packages/{name}/hosts`
+and the packages of `GET /hosts/{id}`. The dashboard's critical CVE counter links to the packages with updates.
+
 ## Structure
 
 - **Sidebar** with grouped navigation (overview, fleet, patching, governance, administration), the **Add agent**
@@ -24,7 +31,7 @@ A layout saved before the tiles existed keeps its panels and gets the five origi
   public `GET /api/v1/server-info`); the desktop app center shows its own version in its header and the terminal app
   center after its title.
 - **Topbar** with the current section, the **⌘K / Ctrl+K command palette** (pages, hosts, actions) and the language toggle.
-- **Pages:** Dashboard · Hosts · Packages · Docker · Groups · App center · Tasks · Policies · Waivers · Vulnerabilities ·
+- **Pages:** Dashboard · Hosts · Packages · Docker · Groups · App center · Tasks · Policies · Waivers ·
   Audit · Logs · Agent tokens · Accounts and roles · Settings. Entries and actions are shown only if the signed-in role allows them.
 - **Panels:** forms and details that should not hide the page open as a slide-over (policy editor, task detail,
   package hosts, Add agent). Confirmations are small centred dialogs. Feedback is a toast; errors tied to a form stay inline.
@@ -46,6 +53,28 @@ words searched in the line and the host name; *Show more* pages back in time (`b
 first page every 10 s. The server's messages are kept in memory since it started (the last 3000 lines); its full log
 stays on the container's standard output. The audit log stays the record of who changed what; Logs is for
 understanding what happened.
+
+## Docker page: advice and update actions (0.11)
+
+Contract: `docs/docker-advice-contract.md`. Components: `DockerList.tsx`, `DockerAdvice.tsx`, `DockerMigration.tsx`.
+
+- **Advice badge:** under a container's name, a tag with the number of findings and the highest severity, written out
+  ("Advice: 4 (medium)") with the status icon, so severity never relies on colour. It comes from `advice_count` of
+  `GET /docker`; no count (old server or agent), or all zero, shows no badge. It opens a dialog fed by
+  `GET /docker/{host}/{container}/advice`: findings with severity tags, detail, a copyable compose snippet
+  (`fix.kind == snippet`) and, for `fix.kind == pin_tag`, a **Pin to <tag>** button (needs `hosts:write` and
+  `tasks:create`) that queues `POST /tasks {host_ids, scope: 'docker', packages: ['docker:<name>'], pin: true}`.
+  Pinning is the only action that changes anything; the dialog says the rest is advisory.
+- **Ask the AI:** shown when the endpoint reports `ai.available`; it calls `POST .../advice/ai`, displays the cached
+  `ai_review` (model, date, text, suggestions with copyable yaml) and states that it is advisory only, that nothing is
+  changed and that only technical facts (never environment values) are sent. The AI profile for this use is chosen in
+  Settings > AI next to the two other use cases (`docker_advice`).
+- **Update actions:** the migration console button appears only when `update_kind == 'migration'`. For `version` the
+  normal **apply version** button (retag flow) is the only action, and holders of `docker:shell` (super administrator by
+  default) get a small **Advanced** button that still opens the console. When `update_kind` is missing (older
+  server) the console button is shown as before.
+- The dialog moves focus into itself (native `<dialog>`), closes with Escape, and the snippet blocks are focusable so
+  they can be scrolled with the keyboard.
 
 ## Add agent
 

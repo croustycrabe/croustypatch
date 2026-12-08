@@ -41,6 +41,9 @@ pub struct Container {
     pub health: String,
     #[serde(default)]
     pub started_at: String,
+    /// What the advisor needs (`meta.facts`, see `facts_from_inspect`); Null when unknown.
+    #[serde(default)]
+    pub facts: Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -69,7 +72,161 @@ pub fn container_from_inspect(v: &Value, repo_digests: Vec<String>) -> Option<Co
     let state = v.pointer("/State/Status").and_then(|x| x.as_str()).unwrap_or("").to_string();
     let health = v.pointer("/State/Health/Status").and_then(|x| x.as_str()).unwrap_or("").to_string();
     let started_at = v.pointer("/State/StartedAt").and_then(|x| x.as_str()).unwrap_or("").to_string();
-    Some(Container { name, image_ref, image_id, repo_digests, compose, mounts, state, health, started_at })
+    let facts = facts_from_inspect(v);
+    Some(Container { name, image_ref, image_id, repo_digests, compose, mounts, state, health, started_at, facts })
+}
+
+const MAX_FACT_LIST: usize = 40;
+const MAX_ENV_NAMES: usize = 60;
+
+fn clip(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+/// A volume name made by Docker itself (64 hex digits) is anonymous: it does not survive a recreation.
+fn anonymous_volume(name: &str) -> bool {
+    name.len() == 64 && name.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// The tag of an image reference as written: `latest`, `1.2.3`, or empty when there is none (Docker reads that as
+/// `latest`). A reference with a digest and no tag has none.
+pub fn image_tag(image_ref: &str) -> String {
+    let no_digest = image_ref.split('@').next().unwrap_or("");
+    match no_digest.rsplit_once(':') {
+        Some((_, t)) if !t.contains('/') => t.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Is the running image a moving target (tag `latest`, or no tag) and not pinned by digest?
+pub fn is_floating(image_ref: &str) -> bool {
+    !image_ref.contains('@') && matches!(image_tag(image_ref).as_str(), "" | "latest")
+}
+
+/// The configuration facts of one container for the advisor (`meta.facts`, docs/docker-advice-contract.md). Bounded
+/// in size. Environment variables are reduced to their NAMES; labels and the command line are not read at all.
+pub fn facts_from_inspect(v: &Value) -> Value {
+    let hc = |k: &str| v.pointer(&format!("/HostConfig/{k}"));
+    let restart = hc("RestartPolicy").and_then(|r| r.get("Name")).and_then(|x| x.as_str()).filter(|x| !x.is_empty()).unwrap_or("no");
+    let network_mode = match hc("NetworkMode").and_then(|x| x.as_str()).unwrap_or("") {
+        "" | "default" => "bridge".to_string(),
+        n => clip(n, 80),
+    };
+    let image_ref = v.pointer("/Config/Image").and_then(|x| x.as_str()).unwrap_or("");
+    let mut docker_sock = false;
+    let mounts: Vec<Value> = v
+        .get("Mounts")
+        .and_then(|m| m.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let dest = m.get("Destination")?.as_str()?;
+            let src = m.get("Source").and_then(|x| x.as_str()).unwrap_or("");
+            if ["/var/run/docker.sock", "/run/docker.sock"].iter().any(|s| src == *s || dest == *s) {
+                docker_sock = true;
+            }
+            let ty = m.get("Type").and_then(|x| x.as_str()).unwrap_or("bind");
+            let kind = match ty {
+                "volume" if anonymous_volume(m.get("Name").and_then(|x| x.as_str()).unwrap_or("")) => "anonymous",
+                "volume" => "named",
+                _ => "path",
+            };
+            Some(serde_json::json!({ "type": clip(ty, 16), "dest": clip(dest, 200), "rw": m.get("RW").and_then(|x| x.as_bool()).unwrap_or(true), "source_kind": kind }))
+        })
+        .take(MAX_FACT_LIST)
+        .collect();
+    let port_map = v.pointer("/NetworkSettings/Ports").and_then(|p| p.as_object()).filter(|o| o.values().any(|b| b.as_array().is_some_and(|a| !a.is_empty()))).or_else(|| hc("PortBindings").and_then(|p| p.as_object()));
+    let mut ports: Vec<Value> = vec![];
+    for (k, bindings) in port_map.into_iter().flatten() {
+        let (cport, proto) = k.split_once('/').unwrap_or((k.as_str(), "tcp"));
+        let Ok(cport) = cport.parse::<u16>() else { continue };
+        for b in bindings.as_array().into_iter().flatten() {
+            let Some(host) = b.get("HostPort").and_then(|x| x.as_str()).and_then(|x| x.parse::<u16>().ok()) else { continue };
+            let ip = b.get("HostIp").and_then(|x| x.as_str()).filter(|x| !x.is_empty()).unwrap_or("0.0.0.0");
+            let p = serde_json::json!({ "host_ip": clip(ip, 45), "host": host, "container": cport, "proto": clip(proto, 8) });
+            if !ports.contains(&p) && ports.len() < MAX_FACT_LIST {
+                ports.push(p);
+            }
+        }
+    }
+    // NAME=value: only what is before the first `=` is kept
+    let env_names: Vec<String> = v.pointer("/Config/Env").and_then(|e| e.as_array()).into_iter().flatten().filter_map(|e| e.as_str()).map(|e| clip(e.split('=').next().unwrap_or(""), 80)).filter(|n| !n.is_empty()).take(MAX_ENV_NAMES).collect();
+    let cap_add: Vec<String> = hc("CapAdd").and_then(|c| c.as_array()).into_iter().flatten().filter_map(|c| c.as_str()).map(|c| clip(c, 40)).take(MAX_FACT_LIST).collect();
+    let healthcheck = v.pointer("/Config/Healthcheck/Test").and_then(|t| t.as_array()).is_some_and(|t| !t.is_empty() && t[0].as_str() != Some("NONE"));
+    let num = |k: &str| hc(k).and_then(|x| x.as_i64()).unwrap_or(0);
+    serde_json::json!({
+        "restart": clip(restart, 24),
+        "privileged": hc("Privileged").and_then(|x| x.as_bool()).unwrap_or(false),
+        "network_mode": network_mode,
+        "user": clip(v.pointer("/Config/User").and_then(|x| x.as_str()).unwrap_or(""), 64),
+        "healthcheck": healthcheck,
+        "cap_add": cap_add,
+        "read_only_rootfs": hc("ReadonlyRootfs").and_then(|x| x.as_bool()).unwrap_or(false),
+        "docker_sock": docker_sock,
+        "mounts": mounts,
+        "ports": ports,
+        "env_names": env_names,
+        "memory_limit": num("Memory") > 0,
+        "cpu_limit": num("NanoCpus") > 0 || num("CpuQuota") > 0,
+        "image_tag": clip(&image_tag(image_ref), 128),
+        "pinned_digest": image_ref.contains("@sha256"),
+    })
+}
+
+/// The version tag that is the very image a floating (`latest`) container runs: among the registry's release tags
+/// (`1.27.3`, `v2.1`) the one whose digest is one of the running image's `RepoDigests`. The most specific wins
+/// (`1.27.3` over `1.27`), then the highest. `tags` are (tag, digest the registry gives it).
+pub fn resolve_pin(running: &[String], tags: &[(String, String)]) -> Option<String> {
+    let same = |d: &str| !d.is_empty() && running.iter().any(|r| r.rsplit('@').next() == Some(d));
+    tags.iter()
+        .filter(|(_, d)| same(d))
+        .filter_map(|(t, _)| registry::release_shape(t).map(|n| (n, t)))
+        .max_by(|(a, _), (b, _)| (a.len(), a).cmp(&(b.len(), b)))
+        .map(|(_, t)| t.clone())
+}
+
+/// How many release tags are compared with the running digest (newest first), and the time for all of it.
+const PIN_CANDIDATES: usize = 8;
+const PIN_BUDGET: Duration = Duration::from_secs(25);
+
+type PinCache = std::sync::Mutex<std::collections::HashMap<(String, String, String), (std::time::Instant, Option<String>)>>;
+
+fn pin_cache() -> &'static PinCache {
+    static CACHE: std::sync::OnceLock<PinCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// `meta.pin.tag` of a floating container: lists the release tags of `t` (the registry whose digest check just
+/// answered; a bounded listing) and asks the digest of the newest few (HEAD only). No call at all when the image is
+/// not floating or has no known digest. Cached 6 hours. Callers pass only registries `Registries::targets` allowed,
+/// so offline mode is respected.
+pub async fn pin_lookup(c: &Container, t: &registry::ImageRef) -> Option<String> {
+    if !is_floating(&c.image_ref) || c.repo_digests.is_empty() {
+        return None;
+    }
+    let key = (t.registry.clone(), t.repository.clone(), c.repo_digests.join(","));
+    if let Some((at, found)) = pin_cache().lock().ok().and_then(|m| m.get(&key).cloned()) {
+        if at.elapsed() < Duration::from_secs(6 * 3600) {
+            return found;
+        }
+    }
+    let work = async {
+        let mut names = registry::list_release_tags(t).await.ok()?;
+        names.sort_by_key(|n| std::cmp::Reverse(registry::release_shape(n)));
+        names.truncate(PIN_CANDIDATES);
+        let mut seen = vec![];
+        for n in names {
+            if let Ok(d) = registry::remote_digest(&registry::ImageRef { tag: n.clone(), ..t.clone() }).await {
+                seen.push((n, d));
+            }
+        }
+        Some(resolve_pin(&c.repo_digests, &seen))
+    };
+    let found = tokio::time::timeout(PIN_BUDGET, work).await.ok().flatten()?;
+    if let Ok(mut m) = pin_cache().lock() {
+        m.insert(key, (std::time::Instant::now(), found.clone()));
+    }
+    found
 }
 
 /// A path from a compose label, as it exists on the host. If it does not exist as written, it may be a path inside a
@@ -128,6 +285,9 @@ pub fn entry_with(c: &Container, remote: Option<&str>, newer: Option<&registry::
     if let Some(cp) = &c.compose {
         // where the stack's files are (as the labels say), for the migration console's command lines
         meta["compose"] = serde_json::json!({ "dir": cp.working_dir, "files": cp.config_files });
+    }
+    if !c.facts.is_null() {
+        meta["facts"] = c.facts.clone();
     }
     if let Some(n) = newer {
         meta["latest"] = serde_json::json!({ "tag": n.tag, "major": n.major, "same_major": n.same_major });
@@ -252,6 +412,13 @@ pub async fn newer_version(img: &registry::ImageRef) -> Option<registry::Newer> 
 
 /// What the registry checks of one container found, kept in its inventory entry (`meta.check`) so the interface can
 /// say why there is no suggestion.
+pub fn with_pin(mut e: PackageEntry, tag: Option<&str>) -> PackageEntry {
+    if let Some(t) = tag {
+        e.meta["pin"] = serde_json::json!({ "tag": t, "same_digest": true });
+    }
+    e
+}
+
 pub fn with_check(mut e: PackageEntry, digest: &str, tags: &str, via: &str) -> PackageEntry {
     e.meta["check"] = serde_json::json!({ "digest": digest, "tags": tags });
     if !via.is_empty() {
@@ -289,6 +456,7 @@ pub async fn inventory(r: &Runner, regs: &registry::Registries) -> Vec<PackageEn
     let mut jobs = tokio::task::JoinSet::new();
     for (i, c) in list.iter().enumerate() {
         let image = c.image_ref.clone();
+        let c = c.clone();
         let name = c.name.clone();
         let gate = gate.clone();
         let regs = regs.clone();
@@ -296,12 +464,12 @@ pub async fn inventory(r: &Runner, regs: &registry::Registries) -> Vec<PackageEn
             let _slot = gate.acquire().await;
             match registry::parse(&image) {
                 // pinned by digest: never updated, nothing to look for
-                Ok(img) if img.digest.is_some() => (i, None, None, "pinned".to_string(), "pinned".to_string(), String::new()),
+                Ok(img) if img.digest.is_some() => (i, None, None, "pinned".to_string(), "pinned".to_string(), String::new(), None),
                 Ok(img) => {
                     let targets = regs.targets(&img);
                     if targets.is_empty() {
                         // offline, and no local registry holds this image's registry
-                        return (i, None, None, "offline".to_string(), "offline".to_string(), String::new());
+                        return (i, None, None, "offline".to_string(), "offline".to_string(), String::new(), None);
                     }
                     // the first place that answers; the version tags are looked up in the same place
                     let mut last_err = String::new();
@@ -309,8 +477,9 @@ pub async fn inventory(r: &Runner, regs: &registry::Registries) -> Vec<PackageEn
                         match registry::remote_digest(t).await {
                             Ok(d) => {
                                 let tags = newer_version_checked(t).await;
+                                let pin = pin_lookup(&c, t).await;
                                 let via = if t.registry.eq_ignore_ascii_case(&img.registry) { String::new() } else { t.registry.clone() };
-                                return (i, Some(d), tags.newer, "ok".to_string(), tags.how, via);
+                                return (i, Some(d), tags.newer, "ok".to_string(), tags.how, via, pin);
                             }
                             Err(e) => {
                                 tracing::debug!(container = %name, registry = %t.registry, "registry check: {e:#}");
@@ -320,24 +489,24 @@ pub async fn inventory(r: &Runner, regs: &registry::Registries) -> Vec<PackageEn
                     }
                     // none answered the digest: the tags may still be readable (a registry that refuses HEAD)
                     let tags = newer_version_checked(&targets[0]).await;
-                    (i, None, tags.newer, format!("error: {last_err}"), tags.how, String::new())
+                    (i, None, tags.newer, format!("error: {last_err}"), tags.how, String::new(), None)
                 }
-                Err(e) => (i, None, None, format!("error: {e:#}"), "error".to_string(), String::new()),
+                Err(e) => (i, None, None, format!("error: {e:#}"), "error".to_string(), String::new(), None),
             }
         });
     }
-    type Found = (Option<String>, Option<registry::Newer>, String, String, String);
-    let mut found: Vec<Found> = vec![(None, None, String::new(), String::new(), String::new()); list.len()];
-    while let Some(Ok((i, remote, newer, digest, tags, via))) = jobs.join_next().await {
-        found[i] = (remote, newer, digest, tags, via);
+    type Found = (Option<String>, Option<registry::Newer>, String, String, String, Option<String>);
+    let mut found: Vec<Found> = vec![(None, None, String::new(), String::new(), String::new(), None); list.len()];
+    while let Some(Ok((i, remote, newer, digest, tags, via, pin))) = jobs.join_next().await {
+        found[i] = (remote, newer, digest, tags, via, pin);
     }
     let all_mounts: Vec<(String, String)> = list.iter().flat_map(|c| c.mounts.iter().cloned()).collect();
     list.iter()
         .zip(found)
-        .map(|(c, (remote, newer, digest, tags, via))| {
+        .map(|(c, (remote, newer, digest, tags, via, pin))| {
             // can the suggested version be applied (and by changing which file)? Planned on the real compose files.
             let apply = newer.as_ref().and_then(|n| registry::parse(&c.image_ref).ok().map(|_| n)).map(|n| retag_hint(c, &all_mounts, &format!("{}:{}", retag::split_tag(&c.image_ref).map_or(c.image_ref.as_str(), |t| t.0), n.tag), n.major));
-            with_check(entry_with(c, remote.as_deref(), newer.as_ref(), apply), &digest, &tags, &via)
+            with_pin(with_check(entry_with(c, remote.as_deref(), newer.as_ref(), apply), &digest, &tags, &via), pin.as_deref())
         })
         .collect()
 }

@@ -1,6 +1,6 @@
 //! AI endpoints: test the configured provider, and ask for a second opinion on a pending task.
 use super::admin::load_setting;
-use crate::ai::{self, AiConfig};
+use crate::ai::{self, AiConfig, UseCase};
 use crate::audit::{self, Event};
 use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
@@ -12,16 +12,30 @@ use diesel::prelude::*;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-async fn config(state: &web::Data<AppState>) -> ApiResult<AiConfig> {
+async fn config(state: &web::Data<AppState>, uc: UseCase) -> ApiResult<AiConfig> {
     let st = state.clone();
     let v = state.db(move |c| load_setting(c, &st, "ai")).await?;
-    AiConfig::from_setting(&v).ok_or_else(|| ApiError::Conflict("AI is switched off or not configured (Settings > AI)".into()))
+    AiConfig::for_use(&v, uc).ok_or_else(|| ApiError::Conflict("AI is switched off or not configured (Settings > AI)".into()))
+}
+
+#[derive(serde::Deserialize, Default)]
+pub struct TestBody {
+    /// The saved profile to test; without it, the profile serving context validation.
+    #[serde(default)]
+    pub profile: Option<String>,
 }
 
 /// Round trip to the provider with a tiny fixed question; reports latency and whether the answer is usable.
-pub async fn test(state: web::Data<AppState>, user: AuthUser) -> ApiResult<HttpResponse> {
+pub async fn test(state: web::Data<AppState>, user: AuthUser, body: Option<web::Json<TestBody>>) -> ApiResult<HttpResponse> {
     user.require("settings:write")?;
-    let cfg = config(&state).await?;
+    let cfg = match body.and_then(|b| b.into_inner().profile).filter(|p| !p.is_empty()) {
+        Some(id) => {
+            let st = state.clone();
+            let v = state.db(move |c| load_setting(c, &st, "ai")).await?;
+            AiConfig::for_profile(&v, &id).ok_or_else(|| ApiError::Conflict("this AI profile does not exist, is switched off or is incomplete: save it first (Settings > AI)".into()))?
+        }
+        None => config(&state, UseCase::ContextValidation).await?,
+    };
     let t0 = std::time::Instant::now();
     let ctx = json!({ "machine": { "type": "server", "environment": "production", "exposed_to_internet": true }, "updates": { "count": 1, "security_count": 1, "highest_cvss": 9.8, "exploited_in_the_wild": true, "packages": [{ "name": "openssl", "security": true }] }, "deterministic_baseline": { "contextual_risk": "Critical" } });
     let res = ai::verdict(&cfg, &ctx).await;
@@ -36,9 +50,10 @@ pub async fn test(state: web::Data<AppState>, user: AuthUser) -> ApiResult<HttpR
 pub async fn review_task(state: web::Data<AppState>, user: AuthUser, path: web::Path<Uuid>) -> ApiResult<HttpResponse> {
     user.require("tasks:read")?;
     let id = path.into_inner();
-    let cfg = config(&state).await?;
+    let u = user.clone();
     let (task, host): (Task, Host) = state
         .db(move |c| {
+            u.check_task(c, id, false)?;
             let t: Task = tasks::table.find(id).select(Task::as_select()).first(c).map_err(|_| ApiError::NotFound("task"))?;
             let h: Host = hosts::table.find(t.host_id).select(Host::as_select()).first(c)?;
             Ok((t, h))
@@ -47,6 +62,7 @@ pub async fn review_task(state: web::Data<AppState>, user: AuthUser, path: web::
     if !matches!(task.kind.as_str(), "patch" | "docker") {
         return Err(ApiError::bad("only patch tasks can be reviewed"));
     }
+    let cfg = config(&state, UseCase::ContextValidation).await?;
     let baseline = task.decision.as_ref().and_then(|d| d.get("assessment")).cloned().unwrap_or(Value::Null);
     let ctx = json!({
         "machine": { "os": host.distro, "type": host.asset_type, "environment": host.environment, "criticality": host.criticality, "exposed_to_internet": host.internet_exposed, "has_staging_copy": host.has_staging, "tags": host.tags },

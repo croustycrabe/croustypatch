@@ -1,6 +1,8 @@
 'use client';
 import { useEffect, useState } from 'react';
+import { AiProfiles } from '@/components/AiProfiles';
 import { DockerRegistries } from '@/components/DockerRegistries';
+import { WazuhCard } from '@/components/WazuhCard';
 import { Button, Card, Field, LinkButton, Notice, PageHeader, Select, Spinner, Switch, Tag, TextArea, TextInput } from '@/components/ui';
 import { api } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
@@ -56,14 +58,7 @@ function Settings() {
         </Card>
 
         <Card title={t('settings.ai')} actions={<SaveBtn k="ai" />}>
-          <div className="form-grid">
-            <div className="span-all"><Switch checked={s.ai.enabled} disabled={!writable} onChange={(v) => setS({ ...s, ai: { ...s.ai, enabled: v } })}>{t('settings.ai.enabled')}</Switch></div>
-            <Field label={t('settings.ai.url')}>{(i) => <TextInput id={i} value={s.ai.base_url} placeholder="http://localhost:11434/v1" disabled={!writable} onChange={(e) => setS({ ...s, ai: { ...s.ai, base_url: e.target.value } })} />}</Field>
-            <Field label={t('settings.ai.model')}>{(i) => <TextInput id={i} value={s.ai.model} disabled={!writable} onChange={(e) => setS({ ...s, ai: { ...s.ai, model: e.target.value } })} />}</Field>
-            <Field label={t('settings.ai.key')} hint={s.ai.api_key_set ? t('settings.ai.key_set') : undefined}>{(i) => <TextInput id={i} type="password" autoComplete="off" value={s.ai.api_key} disabled={!writable} onChange={(e) => setS({ ...s, ai: { ...s.ai, api_key: e.target.value } })} />}</Field>
-          </div>
-          <p className="field__hint" style={{ marginTop: 14 }}>{t('settings.ai.note')}</p>
-          {writable && <AiTest />}
+          <AiProfiles ai={s.ai} writable={writable} onChange={(ai) => setS({ ...s, ai })} />
         </Card>
 
         <Card title={t('settings.isolation')} actions={writable ? <Button variant="primary" small disabled={act.pending} onClick={() => void save('isolation', { ...s.isolation, ssh_port: Number(s.isolation.ssh_port), ssh_sources: (sources ?? s.isolation.ssh_sources.join('\n')).split(/[\s,]+/).map((x) => x.trim()).filter(Boolean) }).then(() => setSources(null))}>{t('common.save')}</Button> : null}>
@@ -88,22 +83,11 @@ function Settings() {
           </Card>
         </div>
 
+        {can('integrations:read') && <WazuhCard saved={data.data?.integrations?.wazuh} onSaved={data.reload} canWrite={can('integrations:write')} />}
+
         <DockerRegistries mode={data.data?.connectivity.mode} />
       </div>
     </>
-  );
-}
-
-function AiTest() {
-  const { t } = useI18n();
-  const act = useAction();
-  const [r, setR] = useState<{ ok: boolean; latency_ms: number; contextual_risk?: string; error?: string } | null>(null);
-  return (
-    <div className="stack" style={{ marginTop: 14 }}>
-      <div><Button small disabled={act.pending} onClick={() => void act.run(async () => setR(await api('POST', '/ai/test')))}>{act.pending ? <span className="cs-spinner" aria-hidden="true" /> : null}{t('ai.test')}</Button></div>
-      {act.error && <Notice kind="error">{act.error}</Notice>}
-      {r && (r.ok ? <Notice kind="ok">{t('ai.test.ok', { ms: r.latency_ms, risk: r.contextual_risk ?? '' })}</Notice> : <Notice kind="error">{t('ai.test.fail', { e: r.error ?? '' })}</Notice>)}
-    </div>
   );
 }
 

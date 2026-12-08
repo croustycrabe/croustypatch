@@ -68,8 +68,10 @@ pub fn check_refs(running: &str, new: &str) -> Result<(), String> {
     if [running, new].iter().any(|r| r.is_empty() || r.len() > 300 || r.chars().any(|c| c.is_whitespace() || c.is_control() || c == '@' || c == '$')) {
         return Err("the image reference is not a plain name:tag".into());
     }
-    let (Some((rb, rt)), Some((nb, nt))) = (split_tag(running), split_tag(new)) else {
-        return Err(format!("{running} or {new} has no tag"));
+    // a running image without a tag is `latest` (pinning a floating image writes its version tag over it)
+    let (rb, rt) = split_tag(running).unwrap_or((running, "latest"));
+    let Some((nb, nt)) = split_tag(new) else {
+        return Err(format!("{new} has no tag"));
     };
     if rb != nb {
         return Err(format!("{new} is not the same image as {running}: only the tag may change"));

@@ -11,9 +11,13 @@ fn step(title: &str, command: &str) -> ShellStep {
 }
 
 async fn run(steps: Vec<ShellStep>, dry: bool) -> (Vec<croustypatch_common::protocol::TaskUpdate>, tempfile::TempDir) {
+    run_rb(steps, vec![], 0, dry).await
+}
+
+async fn run_rb(steps: Vec<ShellStep>, rollback: Vec<ShellStep>, rollback_from: usize, dry: bool) -> (Vec<croustypatch_common::protocol::TaskUpdate>, tempfile::TempDir) {
     let mut rig = support::rig_with(serde_json::json!({ "installed": [] }), dry);
     let task = Uuid::new_v4();
-    rig.send(task, CommandAction::DockerShell { container: "docker:db".into(), steps, source: "manual".into() });
+    rig.send(task, CommandAction::DockerShell { container: "docker:db".into(), steps, source: "manual".into(), rollback, rollback_from });
     let updates = rig.until_terminal(task, 60).await;
     (updates, rig.dir)
 }
@@ -73,4 +77,38 @@ fn a_long_output_keeps_its_head_and_its_tail() {
     assert_eq!(c.len(), 81);
     assert_eq!((c[0].as_str(), c[20].as_str(), c[80].as_str()), ("line 1", "… 220 lines left out …", "line 300"));
     assert_eq!(clip("a\nb", 80), vec!["a", "b"]);
+}
+
+#[tokio::test]
+async fn a_failure_after_the_first_change_rolls_back_by_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let (changed, undone, never) = (dir.path().join("changed"), dir.path().join("undone"), dir.path().join("never"));
+    let steps = vec![step("backup", "true"), step("change", &format!("touch {}", changed.display())), step("start", "echo 'container is restarting' >&2; exit 1"), step("restore", &format!("touch {}", never.display()))];
+    let rollback = vec![step("put back", &format!("rm {} && touch {}", changed.display(), undone.display()))];
+    let (u, _d) = run_rb(steps, rollback, 1, false).await;
+    let last = u.last().unwrap();
+    assert_eq!(last.status, TaskStatus::Failed);
+    assert!(last.message.contains("step 3/4 (start) failed") && last.message.contains("rolled back automatically"), "{}", last.message);
+    assert!(undone.exists() && !changed.exists(), "the rollback ran");
+    assert!(!never.exists(), "the steps after the failed one did not");
+    assert!(last.log.join("\n").contains("rollback 1/1: put back"));
+}
+
+#[tokio::test]
+async fn a_failure_before_any_change_rolls_nothing_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let undone = dir.path().join("undone");
+    let (u, _d) = run_rb(vec![step("backup", "exit 2"), step("stop", "true")], vec![step("put back", &format!("touch {}", undone.display()))], 1, false).await;
+    let last = u.last().unwrap();
+    assert_eq!(last.status, TaskStatus::Failed);
+    assert!(last.message.contains("nothing had been changed yet"), "{}", last.message);
+    assert!(!undone.exists(), "a container that was never stopped is not touched");
+}
+
+#[tokio::test]
+async fn a_rollback_that_fails_says_so() {
+    let (u, _d) = run_rb(vec![step("change", "true"), step("start", "exit 1")], vec![step("put back", "exit 5")], 0, false).await;
+    let last = u.last().unwrap();
+    assert_eq!(last.status, TaskStatus::Failed);
+    assert!(last.message.contains("did not finish") && last.message.contains("by hand"), "{}", last.message);
 }

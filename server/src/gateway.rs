@@ -84,6 +84,7 @@ pub async fn enroll(req: HttpRequest, state: web::Data<AppState>, body: web::Jso
     }
     let server_pub = state.server_public_pem.clone();
     let hash = token_hash(&b.token);
+    let host_lc = b.facts.hostname.trim().to_ascii_lowercase();
     let st = state.clone();
     let resp = state
         .db(move |c| {
@@ -97,7 +98,9 @@ pub async fn enroll(req: HttpRequest, state: web::Data<AppState>, body: web::Jso
                         .filter(enrollment_tokens::token_hash.eq(&hash))
                         .filter(enrollment_tokens::revoked.eq(false))
                         .filter(enrollment_tokens::expires_at.gt(now))
-                        .filter(enrollment_tokens::used_count.lt(enrollment_tokens::max_uses)),
+                        .filter(enrollment_tokens::used_count.lt(enrollment_tokens::max_uses))
+                        // A token tied to a hostname is spent only by that host (a mismatch looks like any bad token).
+                        .filter(enrollment_tokens::hostname.is_null().or(enrollment_tokens::hostname.eq(&host_lc))),
                 )
                 .set(enrollment_tokens::used_count.eq(enrollment_tokens::used_count + 1))
                 .returning((enrollment_tokens::id, enrollment_tokens::group_id, enrollment_tokens::environment, enrollment_tokens::comm_mode, enrollment_tokens::modules))
@@ -532,7 +535,14 @@ pub fn claim_due_commands(c: &mut PgConnection, state: &AppState, host_id: Uuid)
                     mark_failed(c, id, "the migration steps are not valid", now)?;
                     continue;
                 }
-                CommandAction::DockerShell { container: e.get("container").and_then(|v| v.as_str()).unwrap_or("").to_string(), steps, source: e.get("source").and_then(|v| v.as_str()).unwrap_or("").to_string() }
+                let rollback: Vec<croustypatch_common::protocol::ShellStep> = e.get("rollback").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+                CommandAction::DockerShell {
+                    container: e.get("container").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    steps,
+                    source: e.get("source").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    rollback,
+                    rollback_from: e.get("rollback_from").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                }
             }
             None => {
                 mark_failed(c, id, "unknown task kind", now)?;
@@ -637,7 +647,12 @@ pub async fn ws_tunnel(req: HttpRequest, body: web::Payload, state: web::Data<Ap
                     Some(m) => { if session.text(serde_json::to_string(&m).unwrap()).await.is_err() { break; } }
                     None => break,
                 },
-                _ = ping.tick() => { if session.ping(b"").await.is_err() { break; } }
+                // a WebSocket ping, and the same thing as a data frame: a proxy that relays only data frames still keeps the
+                // agent's silence timer fed
+                _ = ping.tick() => {
+                    if session.ping(b"").await.is_err() { break; }
+                    if session.text(serde_json::to_string(&ServerMessage::Keepalive).unwrap()).await.is_err() { break; }
+                }
             }
         }
         if st.hub.unregister(host_id, sid) {

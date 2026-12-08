@@ -64,6 +64,16 @@ enum Cmd {
     },
     /// Print this machine's type as detected by the agent: laptop, workstation or server.
     MachineType,
+    /// Print what this host knows about its own installation and enrolment as JSON (no network, no root needed
+    /// beyond reading the state directory). Used by automation such as the Ansible collection.
+    Status,
+    /// Stop and remove the agent from this host (service, binaries, desktop files). The enrolment and configuration
+    /// are kept unless --purge is given; the host record on the server is not touched.
+    Uninstall {
+        /// Also delete the identity key, the state directory and the configuration.
+        #[arg(long)]
+        purge: bool,
+    },
 }
 
 fn load_config(cli: &Cli) -> Result<Config> {
@@ -219,6 +229,65 @@ async fn doctor(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+async fn status(cli: &Cli) -> Result<()> {
+    let cfg = load_config(cli)?;
+    let identity = Identity::load(&cfg).ok();
+    let service_active = std::process::Command::new("systemctl").args(["is-active", "--quiet", "croustypatch-agent"]).status().map(|s| s.success()).unwrap_or(false);
+    let out = serde_json::json!({
+        "installed": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "enrolled": identity.is_some() && !cfg.server_url.is_empty(),
+        "agent_id": identity.as_ref().map(|i| i.agent_id.to_string()),
+        "server_url": (!cfg.server_url.is_empty()).then_some(&cfg.server_url),
+        "mode": cfg.mode,
+        "service_active": service_active,
+    });
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+fn uninstall(purge: bool) -> Result<()> {
+    #[cfg(unix)]
+    if unsafe { libc_geteuid() } != 0 {
+        bail!("uninstall needs root: run it with sudo");
+    }
+    let sh = |program: &str, args: &[&str]| {
+        let _ = std::process::Command::new(program).args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    };
+    let rm = |path: &str| match std::fs::remove_file(path) {
+        Ok(()) => println!("removed {path}"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => eprintln!("could not remove {path}: {e}"),
+    };
+    sh("systemctl", &["disable", "--now", "croustypatch-agent"]);
+    for f in [
+        "/etc/systemd/system/croustypatch-agent.service",
+        "/usr/local/bin/croustypatch-portal",
+        "/usr/local/bin/croustypatch-portal-gui",
+        "/usr/share/applications/croustypatch-portal.desktop",
+        "/usr/share/icons/hicolor/256x256/apps/croustypatch-portal.png",
+        "/etc/xdg/autostart/croustypatch-update-notifier.desktop",
+    ] {
+        rm(f);
+    }
+    sh("systemctl", &["daemon-reload"]);
+    if purge {
+        for d in ["/var/lib/croustypatch", "/etc/croustypatch"] {
+            match std::fs::remove_dir_all(d) {
+                Ok(()) => println!("removed {d}"),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => eprintln!("could not remove {d}: {e}"),
+            }
+        }
+    } else {
+        println!("kept /var/lib/croustypatch and /etc/croustypatch (the enrolment); use --purge to delete them");
+    }
+    // Last: the running binary itself (Linux lets a program delete its own file).
+    rm("/usr/local/bin/croustypatch-agent");
+    println!("the agent is uninstalled; the host record on the server is unchanged (delete it there if the host is gone)");
+    Ok(())
+}
+
 async fn portal(socket: &str, force: launcher::Force) -> Result<()> {
     if launcher::decide(force) == launcher::Client::Gui {
         let e = launcher::exec_gui(socket);
@@ -245,6 +314,8 @@ async fn main() -> Result<()> {
         Cmd::Scan => scan(&cli).await,
         Cmd::Doctor => doctor(&cli).await,
         Cmd::Portal { socket, gui, tui } => portal(socket, if *gui { launcher::Force::Gui } else if *tui { launcher::Force::Tui } else { launcher::Force::Auto }).await,
+        Cmd::Status => status(&cli).await,
+        Cmd::Uninstall { purge } => uninstall(*purge),
         Cmd::MachineType => {
             let (is_laptop, _) = facts::power_state().await;
             println!("{}", facts::machine_type(is_laptop, facts::desktop_detected()));

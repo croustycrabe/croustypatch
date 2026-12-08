@@ -8,6 +8,8 @@
 #   CROUSTYPATCH_CA_FILE=PATH     trust this CA/certificate for the server (private PKI, self-signed)
 #   CROUSTYPATCH_FORCE=1          enrol again even if this host is already enrolled (implied by a token: running the
 #                                 installer with a token always enrols, e.g. after the host was deleted in the web UI)
+#   CROUSTYPATCH_IF_MISSING=1     enrol only when this host has no identity yet, even with a token (automation: running
+#                                 the installer twice never enrols twice; the token is not consumed)
 #   CROUSTYPATCH_DRY_RUN=1        install an agent that only logs what it would do
 #   CROUSTYPATCH_PORTAL_GUI=1|0   install the desktop app center or not (default: on laptops and workstations)
 #
@@ -53,6 +55,9 @@ sha256_of() {
 CONF=/etc/croustypatch/agent.toml
 STATE=/var/lib/croustypatch
 # An enrolled host upgrades without a token; a new (or forced) enrolment needs one. Checked before anything is touched.
+if [ "${CROUSTYPATCH_IF_MISSING:-0}" = 1 ] && [ -f "$STATE/identity.json" ]; then
+  TOKEN=""
+fi
 if [ "${CROUSTYPATCH_FORCE:-0}" = 1 ] || [ ! -f "$STATE/identity.json" ]; then
   [ -n "$TOKEN" ] || die "CROUSTYPATCH_ENROLL_TOKEN is not set (create one in the web UI: Hosts > Add agent)"
 fi

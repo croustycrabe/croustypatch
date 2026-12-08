@@ -75,7 +75,7 @@ fn load(c: &mut PgConnection, host: Uuid, name: &str, to: Option<String>) -> Api
 }
 
 fn ai_config(c: &mut PgConnection, st: &AppState) -> Option<crate::ai::AiConfig> {
-    crate::api::admin::load_setting(c, st, "ai").ok().and_then(|v| crate::ai::AiConfig::from_setting(&v))
+    crate::api::admin::load_setting(c, st, "ai").ok().and_then(|v| crate::ai::AiConfig::for_use(&v, crate::ai::UseCase::DockerUpgrade))
 }
 
 /// GET /docker/migration — the templates for one container, and whether this user, this host and this server can run them.
@@ -86,19 +86,26 @@ pub async fn migration(state: web::Data<AppState>, user: AuthUser, q: web::Query
     if !docker_migration::valid_container(&name) {
         return Err(ApiError::bad("not a container name"));
     }
-    let can_run = user.can(PERMISSION);
     let st = state.clone();
     let out = state
         .db(move |c| {
+            user.check_host(c, q.host_id, false)?;
+            // running the steps needs the permission and write access to the host's groups
+            let can_run = user.can(PERMISSION) && user.can_see_host(c, q.host_id, true)?;
             let l = load(c, q.host_id, &name, q.to)?;
             let ai = ai_config(c, &st).is_some();
             let mut out = json!({
                 "container": name, "image": l.image, "suggested": l.suggested, "to": l.to, "family": docker_migration::family(&l.image),
                 "can_run": can_run, "docker_module": docker_on(&l.modules), "agent_ready": crate::modules::has_capability(&l.facts, capability::DOCKER_SHELL),
-                "ai": { "available": ai }, "templates": [],
+                "ai": { "available": ai }, "templates": [], "advice": [],
+                // whether the agent puts things back by itself when a step fails after the first change
+                "auto_rollback": crate::modules::has_capability(&l.facts, capability::DOCKER_SHELL_ROLLBACK),
             });
             match &l.ctx {
-                Ok(ctx) => out["templates"] = serde_json::to_value(docker_migration::templates(ctx)).unwrap_or_default(),
+                Ok(ctx) => {
+                    out["templates"] = serde_json::to_value(docker_migration::templates(ctx)).unwrap_or_default();
+                    out["advice"] = json!(docker_migration::advice(ctx));
+                }
                 Err(why) => out["problem"] = json!(why),
             }
             Ok(out)
@@ -120,6 +127,7 @@ pub async fn plan(state: web::Data<AppState>, user: AuthUser, body: web::Json<Mi
     let st = state.clone();
     let (ctx, cfg) = state
         .db(move |c| {
+            user.check_host(c, q.host_id, true)?;
             let l = load(c, q.host_id, &name, q.to)?;
             let cfg = ai_config(c, &st).ok_or_else(|| ApiError::Conflict("no AI provider is configured or it is switched off: Settings > AI".into()))?;
             let ctx = l.ctx.map_err(|why| ApiError::bad(why))?;
@@ -142,6 +150,11 @@ pub struct ShellBody {
     /// `manual` (templates and edits) or `ai` (a draft that was reviewed).
     #[serde(default)]
     source: String,
+    /// What the agent runs by itself when a step fails at or after `rollback_from` (agents that can; others ignore it).
+    #[serde(default)]
+    rollback: Vec<ShellStep>,
+    #[serde(default)]
+    rollback_from: usize,
 }
 
 /// POST /docker/shell — queue a run of the steps on the host.
@@ -156,11 +169,18 @@ pub async fn run(state: web::Data<AppState>, user: AuthUser, body: web::Json<She
         return Err(ApiError::bad("source must be manual or ai"));
     }
     check_shell_steps(&b.steps).map_err(ApiError::bad)?;
+    if !b.rollback.is_empty() {
+        check_shell_steps(&b.rollback).map_err(|e| ApiError::bad(format!("rollback: {e}")))?;
+    }
+    if b.rollback_from >= b.steps.len() {
+        return Err(ApiError::bad("rollback_from must point at one of the steps"));
+    }
     let (actor, ip) = (user.username.clone(), user.ip.clone());
     let host = b.host_id;
     let id: Uuid = state
         .db(move |c| {
             c.transaction::<_, ApiError, _>(|c| {
+                user.check_host(c, host, true)?;
                 let (status, facts, modules): (String, Value, Value) = hosts::table.find(host).select((hosts::status, hosts::facts, hosts::modules)).first(c).map_err(|_| ApiError::NotFound("host"))?;
                 if matches!(status.as_str(), "quarantined" | "pending") {
                     return Err(ApiError::Conflict(format!("the host is {status}")));
@@ -179,7 +199,11 @@ pub async fn run(state: web::Data<AppState>, user: AuthUser, body: web::Json<She
                 if open > 0 {
                     return Err(ApiError::Conflict("an update, patch or migration is already running on this host".into()));
                 }
-                let exec = json!({ "container": format!("docker:{name}"), "steps": b.steps, "source": if b.source.is_empty() { "manual" } else { b.source.as_str() } });
+                let mut exec = json!({ "container": format!("docker:{name}"), "steps": b.steps, "source": if b.source.is_empty() { "manual" } else { b.source.as_str() } });
+                if !b.rollback.is_empty() {
+                    exec["rollback"] = json!(b.rollback);
+                    exec["rollback_from"] = json!(b.rollback_from);
+                }
                 let msg = format!("migration console for {name}: {} step(s), requested by {actor}", b.steps.len());
                 let id: Uuid = diesel::insert_into(tasks::table)
                     .values((tasks::host_id.eq(host), tasks::kind.eq("docker_shell"), tasks::status.eq("queued"), tasks::requested_by.eq(&actor), tasks::message.eq(&msg), tasks::exec.eq(Some(exec.clone()))))

@@ -71,7 +71,7 @@ impl Backend {
     pub async fn refresh(&self, r: &Runner, log: &TaskLog) {
         let res = match self {
             Backend::Apt => apt::refresh(r, log).await,
-            Backend::Pacman => Ok(()), // pacman's sync DB is refreshed as part of the full upgrade
+            Backend::Pacman => pacman::refresh(r, log).await,
             Backend::Mock(_) => Ok(()),
         };
         if let Err(e) = res {
@@ -165,7 +165,7 @@ pub fn diff(before: &HashMap<String, String>, after: &HashMap<String, String>) -
     out
 }
 
-/// Parse "name old -> new" lines (pacman `-Qu` / `checkupdates`).
+/// Parse "name old -> new" lines (pacman `-Qu`).
 pub fn parse_arrow_updates(text: &str) -> Vec<(String, String, String)> {
     text.lines()
         .filter_map(|l| {

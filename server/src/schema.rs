@@ -7,6 +7,15 @@ diesel::table! {
         permissions -> Jsonb,
         builtin -> Bool,
         created_at -> Timestamptz,
+        all_groups -> Bool,
+    }
+}
+
+diesel::table! {
+    role_group_access (role_id, group_id) {
+        role_id -> Uuid,
+        group_id -> Uuid,
+        access -> Text,
     }
 }
 
@@ -27,6 +36,10 @@ diesel::table! {
         language -> Text,
         created_at -> Timestamptz,
         last_login_at -> Nullable<Timestamptz>,
+        totp_secret -> Nullable<Text>,
+        totp_enabled -> Bool,
+        totp_recovery -> Jsonb,
+        totp_last_step -> Nullable<Int8>,
     }
 }
 
@@ -88,6 +101,7 @@ diesel::table! {
         modules -> Jsonb,
         metrics -> Jsonb,
         metrics_at -> Nullable<Timestamptz>,
+        wazuh_agent_id -> Nullable<Text>,
     }
 }
 
@@ -113,6 +127,7 @@ diesel::table! {
         created_by -> Text,
         created_at -> Timestamptz,
         modules -> Nullable<Jsonb>,
+        hostname -> Nullable<Text>,
     }
 }
 
@@ -236,6 +251,8 @@ diesel::table! {
 }
 
 diesel::joinable!(users -> roles (role_id));
+diesel::joinable!(role_group_access -> roles (role_id));
+diesel::joinable!(role_group_access -> host_groups (group_id));
 diesel::joinable!(host_group_members -> hosts (host_id));
 diesel::joinable!(host_group_members -> host_groups (group_id));
 diesel::joinable!(host_packages -> hosts (host_id));
@@ -331,6 +348,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     roles, users, dashboard_layouts, settings, host_groups, hosts, host_group_members,
     enrollment_tokens, host_packages, vulnerabilities, policies, policy_groups, tasks,
     task_events, waivers, audit_log, notification_channels, notification_rules, notifications, api_tokens, portal_apps,
+    role_group_access,
 );
 
 diesel::table! {
@@ -387,3 +405,34 @@ diesel::table! {
 
 diesel::joinable!(host_metrics -> hosts (host_id));
 diesel::allow_tables_to_appear_in_same_query!(host_metrics, hosts);
+
+diesel::table! {
+    host_findings (host_id, cve_id, package) {
+        host_id -> Uuid,
+        cve_id -> Text,
+        package -> Text,
+        installed_version -> Text,
+        severity -> Text,
+        cvss -> Nullable<Float8>,
+        summary -> Text,
+        source -> Text,
+        first_seen -> Timestamptz,
+        last_seen -> Timestamptz,
+    }
+}
+
+diesel::joinable!(host_findings -> hosts (host_id));
+diesel::allow_tables_to_appear_in_same_query!(host_findings, hosts);
+diesel::allow_tables_to_appear_in_same_query!(host_findings, vulnerabilities);
+
+diesel::table! {
+    docker_ai_review (host_id, container) {
+        host_id -> Uuid,
+        container -> Text,
+        review -> Jsonb,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::joinable!(docker_ai_review -> hosts (host_id));
+diesel::allow_tables_to_appear_in_same_query!(docker_ai_review, hosts);

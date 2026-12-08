@@ -22,7 +22,7 @@ use uuid::Uuid;
 pub const COOKIE: &str = "cp_session";
 /// Personal API tokens start with this, so they are recognised (and found by secret scanners).
 pub const API_TOKEN_PREFIX: &str = "cpat_";
-const SESSION_HOURS: i64 = 8;
+pub const SESSION_HOURS: i64 = 8;
 const MAX_FAILED: i32 = 5;
 const LOCK_MINUTES: i64 = 15;
 pub const MIN_PASSWORD_LEN: usize = 12;
@@ -44,6 +44,27 @@ pub fn perms_allow(perms: &[String], need: &str) -> bool {
     perms.iter().any(|p| pattern_allows(p, need))
 }
 
+/// Every permission the server checks, as (resource, actions). The Roles page renders its matrix
+/// from this (GET /api/v1/roles/permissions); `tests/http_roles.rs` fails when a permission literal
+/// in the sources is missing here, so the UI and the server cannot drift. Add new permissions here.
+pub const PERMISSION_CATALOGUE: &[(&str, &[&str])] = &[
+    ("dashboard", &["read"]),
+    ("hosts", &["read", "write", "delete"]),
+    ("groups", &["read", "create", "write", "delete"]),
+    ("policies", &["read", "create", "write", "delete"]),
+    ("tasks", &["read", "create", "write"]),
+    ("vulnerabilities", &["read", "write"]),
+    ("waivers", &["read", "create", "approve_ciso", "approve_business"]),
+    ("enrollment", &["read", "create", "delete"]),
+    ("audit", &["read"]),
+    ("settings", &["read", "write"]),
+    ("integrations", &["read", "write"]),
+    ("users", &["read", "create", "write", "delete"]),
+    ("roles", &["read", "create", "write", "delete"]),
+    ("docker", &["shell"]),
+    ("portal", &["commands"]),
+];
+
 /// (name, description, permissions)
 pub struct BuiltinRole(pub &'static str, pub &'static str, pub &'static [&'static str]);
 
@@ -52,7 +73,7 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
     BuiltinRole(
         "admin",
         "Operates the platform; cannot manage accounts or roles",
-        &["hosts:*", "groups:*", "policies:*", "tasks:*", "vulnerabilities:*", "waivers:*", "enrollment:*", "settings:*", "audit:read", "dashboard:*", "users:read", "roles:read"],
+        &["hosts:*", "groups:*", "policies:*", "tasks:*", "vulnerabilities:*", "waivers:*", "enrollment:*", "settings:*", "integrations:*", "audit:read", "dashboard:*", "users:read", "roles:read"],
     ),
     BuiltinRole(
         "operator",
@@ -73,7 +94,7 @@ pub fn ensure_roles(conn: &mut PgConnection) -> ApiResult<()> {
             .values((roles::name.eq(*name), roles::description.eq(*desc), roles::permissions.eq(json!(perms)), roles::builtin.eq(true)))
             .on_conflict(roles::name)
             .do_update()
-            .set((roles::description.eq(*desc), roles::permissions.eq(json!(perms)), roles::builtin.eq(true)))
+            .set((roles::description.eq(*desc), roles::permissions.eq(json!(perms)), roles::builtin.eq(true), roles::all_groups.eq(true)))
             .execute(conn)?;
     }
     Ok(())
@@ -215,6 +236,8 @@ pub struct AuthUser {
     pub must_change_password: bool,
     pub language: String,
     pub ip: String,
+    /// Which machine groups the role reaches (see `crate::scope`). API tokens carry their user's scope.
+    pub scope: crate::scope::Scope,
 }
 
 impl AuthUser {
@@ -230,7 +253,7 @@ impl AuthUser {
     }
 }
 
-type Row = (Uuid, String, bool, bool, String, String, Value);
+type Row = (Uuid, String, bool, bool, String, String, Value, Uuid, bool);
 
 impl FromRequest for AuthUser {
     type Error = ApiError;
@@ -271,19 +294,27 @@ impl FromRequest for AuthUser {
                 }
                 claims.sub.parse().map_err(|_| ApiError::Unauthorized)?
             };
-            let row: Row = state
+            let st = state.clone();
+            let (row, must_enroll): (Row, bool) = state
                 .db(move |c| {
-                    users::table
+                    let row: Row = users::table
                         .inner_join(roles::table)
                         .filter(users::id.eq(uid))
                         .filter(users::disabled.eq(false))
-                        .select((users::id, users::username, users::disabled, users::must_change_password, users::language, roles::name, roles::permissions))
+                        .select((users::id, users::username, users::disabled, users::must_change_password, users::language, roles::name, roles::permissions, roles::id, roles::all_groups))
                         .first(c)
                         .optional()?
-                        .ok_or(ApiError::Unauthorized)
+                        .ok_or(ApiError::Unauthorized)?;
+                    // security.require_2fa: only browser sessions are held back; API tokens keep working.
+                    let must_enroll = from_cookie && crate::mfa::enroll_required(c, &st, uid)?;
+                    Ok((row, must_enroll))
                 })
                 .await?;
+            // super_admin always sees everything, whatever its row says
+            let (role_id, all_groups) = (row.7, row.8 || row.5 == "super_admin");
+            let scope = state.db(move |c| crate::scope::Scope::load(c, role_id, all_groups)).await?;
             let user = AuthUser {
+                scope,
                 id: row.0,
                 username: row.1,
                 must_change_password: row.3,
@@ -295,6 +326,10 @@ impl FromRequest for AuthUser {
             let exempt = matches!(req.path(), "/api/v1/auth/me" | "/api/v1/auth/password" | "/api/v1/auth/logout");
             if user.must_change_password && !exempt {
                 return Err(ApiError::forbidden("password change required"));
+            }
+            let enroll_exempt = exempt || req.path().starts_with("/api/v1/auth/2fa");
+            if must_enroll && !enroll_exempt {
+                return Err(ApiError::forbidden("two-factor enrollment required"));
             }
             Ok(user)
         })
@@ -314,7 +349,7 @@ fn dummy_hash() -> &'static str {
     H.get_or_init(|| hash_password("dummy-password-for-timing"))
 }
 
-fn session_cookie<'a>(value: String, secure: bool, max_age_secs: i64) -> Cookie<'a> {
+pub fn session_cookie<'a>(value: String, secure: bool, max_age_secs: i64) -> Cookie<'a> {
     Cookie::build(COOKIE, value).path("/").http_only(true).secure(secure).same_site(SameSite::Strict).max_age(CookieDuration::seconds(max_age_secs)).finish()
 }
 
@@ -324,20 +359,21 @@ pub async fn login(req: HttpRequest, state: web::Data<AppState>, body: web::Json
     let username = body.username.trim().to_string();
     let password = body.password.clone();
     let st = state.clone();
+    let st2 = state.clone();
     let ip2 = ip.clone();
 
     let outcome = state
         .db(move |c| {
-            type L = (Uuid, Option<String>, bool, i32, Option<chrono::DateTime<Utc>>, String, bool, String, Value);
+            type L = (Uuid, Option<String>, bool, i32, Option<chrono::DateTime<Utc>>, String, bool, String, Value, bool);
             let found: Option<L> = users::table
                 .inner_join(roles::table)
                 .filter(users::username.eq(&username))
                 .filter(users::auth_source.eq("local"))
-                .select((users::id, users::password_hash, users::disabled, users::failed_logins, users::locked_until, users::language, users::must_change_password, roles::name, roles::permissions))
+                .select((users::id, users::password_hash, users::disabled, users::failed_logins, users::locked_until, users::language, users::must_change_password, roles::name, roles::permissions, users::totp_enabled))
                 .first(c)
                 .optional()?;
             let now = Utc::now();
-            let Some((id, hash, disabled, fails, locked, lang, must_change, role, perms)) = found else {
+            let Some((id, hash, disabled, fails, locked, lang, must_change, role, perms, mfa)) = found else {
                 let _ = verify_password(&password, dummy_hash()); // equalise timing
                 audit::record(c, Event::new(&username, "auth.login_failed").details(json!({"reason": "unknown_user"})).ip(&ip2))?;
                 return Err(ApiError::Unauthorized);
@@ -353,20 +389,47 @@ pub async fn login(req: HttpRequest, state: web::Data<AppState>, body: web::Json
                 audit::record(c, Event::new(&username, "auth.login_failed").target("user", &id.to_string()).details(json!({"locked": lock.is_some()})).ip(&ip2))?;
                 return Err(ApiError::Unauthorized);
             }
+            if mfa {
+                // Password right, second factor pending: the failure counter is NOT reset here, so wrong codes
+                // accumulate towards the lockout even if the password step is repeated.
+                audit::record(c, Event::new(&username, "auth.password_ok_2fa_pending").target("user", &id.to_string()).ip(&ip2))?;
+                return Ok(Step::Challenge(id));
+            }
             diesel::update(users::table.find(id)).set((users::failed_logins.eq(0), users::locked_until.eq(None::<chrono::DateTime<Utc>>), users::last_login_at.eq(now))).execute(c)?;
             audit::record(c, Event::new(&username, "auth.login").target("user", &id.to_string()).ip(&ip2))?;
-            Ok((id, username, lang, must_change, role, perms))
+            let enroll = crate::mfa::enroll_required(c, &st2, id)?;
+            Ok(Step::Session(id, session_response(id, &username, &role, &perms, &lang, must_change, enroll)))
         })
         .await?;
 
-    let (id, username, lang, must_change, role, perms) = outcome;
+    match outcome {
+        Step::Challenge(id) => Ok(HttpResponse::Ok().json(json!({ "mfa_required": true, "mfa_token": crate::mfa::challenge_token(&st, id)? }))),
+        Step::Session(id, body) => {
+            let (token, body) = issue_session(&st, id, body)?;
+            Ok(HttpResponse::Ok().cookie(session_cookie(token, secure, SESSION_HOURS * 3600)).json(body))
+        }
+    }
+}
+
+enum Step {
+    Challenge(Uuid),
+    Session(Uuid, Value),
+}
+
+/// The JSON the UI gets after sign-in (also from the second 2FA step).
+pub fn session_response(id: Uuid, username: &str, role: &str, perms: &Value, lang: &str, must_change: bool, enroll_required: bool) -> Value {
+    json!({
+        "id": id, "username": username, "role": role, "permissions": json_strings(perms),
+        "language": lang, "must_change_password": must_change, "mfa_enroll_required": enroll_required
+    })
+}
+
+/// Sign the session cookie value for a fully authenticated user.
+pub fn issue_session(state: &AppState, id: Uuid, body: Value) -> ApiResult<(String, Value)> {
     let now = Utc::now().timestamp();
     let claims = Claims { sub: id.to_string(), iss: "ui".into(), iat: now, exp: now + SESSION_HOURS * 3600, jti: Uuid::new_v4().to_string(), scope: None };
-    let token = jwt::sign_hs256(&st.session_secret, &claims).map_err(ApiError::internal)?;
-    Ok(HttpResponse::Ok().cookie(session_cookie(token, secure, SESSION_HOURS * 3600)).json(json!({
-        "id": id, "username": username, "role": role, "permissions": json_strings(&perms),
-        "language": lang, "must_change_password": must_change
-    })))
+    let token = jwt::sign_hs256(&state.session_secret, &claims).map_err(ApiError::internal)?;
+    Ok((token, body))
 }
 
 pub async fn logout(req: HttpRequest, state: web::Data<AppState>, user: AuthUser) -> ApiResult<HttpResponse> {
@@ -377,10 +440,18 @@ pub async fn logout(req: HttpRequest, state: web::Data<AppState>, user: AuthUser
 
 pub async fn me(state: web::Data<AppState>, user: AuthUser) -> ApiResult<HttpResponse> {
     let id = user.id;
-    let email: Option<String> = state.db(move |c| Ok(users::table.find(id).select(users::email).first::<Option<String>>(c).optional()?.flatten())).await?;
+    let st = state.clone();
+    let (email, two_factor, enroll, local): (Option<String>, bool, bool, bool) = state
+        .db(move |c| {
+            let (email, tf, src): (Option<String>, bool, String) = users::table.find(id).select((users::email, users::totp_enabled, users::auth_source)).first(c)?;
+            Ok((email, tf, crate::mfa::enroll_required(c, &st, id)?, src == "local"))
+        })
+        .await?;
     Ok(HttpResponse::Ok().json(json!({
         "id": user.id, "username": user.username, "role": user.role, "permissions": user.permissions,
-        "language": user.language, "must_change_password": user.must_change_password, "email": email
+        "language": user.language, "must_change_password": user.must_change_password, "email": email,
+        "two_factor": two_factor, "two_factor_available": local, "mfa_enroll_required": enroll,
+        "all_groups": user.scope.all, "read_groups": user.scope.read, "write_groups": user.scope.write
     })))
 }
 

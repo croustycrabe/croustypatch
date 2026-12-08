@@ -119,14 +119,28 @@ fn out(r: &Report) -> Value {
     v
 }
 
+/// The groups a report is limited to (empty = the whole fleet).
+fn report_groups(v: &Value) -> Vec<Uuid> {
+    v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().and_then(|s| s.parse().ok())).collect()).unwrap_or_default()
+}
+
+/// A report is inside a scoped role's reach when it names groups and the role reads all of them: a whole-fleet
+/// report would show hosts the role cannot see.
+fn report_visible(user: &AuthUser, group_ids: &Value) -> bool {
+    let gs = report_groups(group_ids);
+    user.all_groups() || (!gs.is_empty() && gs.iter().all(|g| user.group_visible(*g)))
+}
+
 pub async fn list(state: web::Data<AppState>, user: AuthUser) -> ApiResult<HttpResponse> {
     user.require("settings:read")?;
     let rows: Vec<Report> = state.db(|c| Ok(reports_t::table.order(reports_t::name.asc()).select(Report::as_select()).load(c)?)).await?;
-    Ok(HttpResponse::Ok().json(rows.iter().map(out).collect::<Vec<_>>()))
+    Ok(HttpResponse::Ok().json(rows.iter().filter(|r| report_visible(&user, &r.group_ids)).map(out).collect::<Vec<_>>()))
 }
 
 async fn save(state: web::Data<AppState>, user: AuthUser, id: Option<Uuid>, b: ReportBody) -> ApiResult<HttpResponse> {
     user.require("settings:write")?;
+    // a report is sent to e-mail addresses outside the application: only a role that reaches every group may set one
+    user.require_all_groups()?;
     let s = check(&b)?;
     let r = from_body(&b, &s);
     let channels = b.channel_ids.clone();
@@ -181,6 +195,7 @@ pub async fn update(state: web::Data<AppState>, user: AuthUser, path: web::Path<
 
 pub async fn delete(state: web::Data<AppState>, user: AuthUser, path: web::Path<Uuid>) -> ApiResult<HttpResponse> {
     user.require("settings:write")?;
+    user.require_all_groups()?;
     let id = path.into_inner();
     state
         .db(move |c| {
@@ -201,6 +216,9 @@ pub async fn preview(state: web::Data<AppState>, user: AuthUser, body: web::Json
     let b = body.into_inner();
     let s = check(&b)?;
     let r = from_body(&b, &s);
+    if !report_visible(&user, &r.group_ids) {
+        return Err(ApiError::forbidden("a role limited to some machine groups can preview only a report limited to those groups"));
+    }
     let built = state.db(move |c| reports::build(c, &r, Utc::now())).await?;
     Ok(HttpResponse::Ok().json(json!({ "title": built.title, "text": built.text, "html": built.html, "empty": built.empty })))
 }
@@ -215,6 +233,7 @@ pub struct SendBody {
 /// POST /reports/{id}/send — build and send now; the answer says whether it worked, and why not when it did not.
 pub async fn send_now(state: web::Data<AppState>, user: AuthUser, path: web::Path<Uuid>, body: Option<web::Json<SendBody>>) -> ApiResult<HttpResponse> {
     user.require("settings:write")?;
+    user.require_all_groups()?;
     let id = path.into_inner();
     let to = body.map(|b| b.into_inner().to).unwrap_or_default();
     if let Some(bad) = to.iter().find(|e| !email_ok(e)) {
@@ -230,7 +249,15 @@ pub async fn runs(state: web::Data<AppState>, user: AuthUser, path: web::Path<Uu
     user.require("settings:read")?;
     let id = path.into_inner();
     let rows: Vec<(DateTime<Utc>, String, String, String, Value, String)> = state
-        .db(move |c| Ok(report_runs::table.filter(report_runs::report_id.eq(id)).order(report_runs::at.desc()).limit(20).select((report_runs::at, report_runs::trigger, report_runs::status, report_runs::error, report_runs::recipients, report_runs::title)).load(c)?))
+        .db(move |c| {
+            if !user.all_groups() {
+                let g: Value = reports_t::table.find(id).select(reports_t::group_ids).first(c).map_err(|_| ApiError::NotFound("report"))?;
+                if !report_visible(&user, &g) {
+                    return Err(ApiError::NotFound("report"));
+                }
+            }
+            Ok(report_runs::table.filter(report_runs::report_id.eq(id)).order(report_runs::at.desc()).limit(20).select((report_runs::at, report_runs::trigger, report_runs::status, report_runs::error, report_runs::recipients, report_runs::title)).load(c)?)
+        })
         .await?;
     Ok(HttpResponse::Ok().json(rows.into_iter().map(|(at, trigger, status, error, recipients, title)| json!({ "at": at, "trigger": trigger, "status": status, "error": error, "recipients": recipients, "title": title })).collect::<Vec<_>>()))
 }

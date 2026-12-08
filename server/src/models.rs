@@ -17,6 +17,7 @@ pub struct Role {
     pub permissions: Value,
     pub builtin: bool,
     pub created_at: Ts,
+    pub all_groups: bool,
 }
 
 #[derive(Queryable, Selectable, Serialize, Clone, Debug)]
@@ -77,6 +78,8 @@ pub struct Host {
     /// Latest resource reading (cpu_pct, mem_*, swap_*, load_*, uptime_secs, disks) and when it was taken.
     pub metrics: Value,
     pub metrics_at: Option<Ts>,
+    /// Manual override of the Wazuh agent matching.
+    pub wazuh_agent_id: Option<String>,
 }
 
 #[derive(Queryable, Selectable, Serialize, Clone, Debug)]
@@ -107,6 +110,8 @@ pub struct EnrollmentToken {
     pub created_by: String,
     pub created_at: Ts,
     pub modules: Option<Value>,
+    /// Only a host with this (lowercase) name can use the token.
+    pub hostname: Option<String>,
 }
 
 #[derive(Queryable, Selectable, Serialize, Clone, Debug)]

@@ -216,3 +216,25 @@ async fn policies_are_validated_on_save_and_the_audit_chain_verifies_over_http()
     assert_eq!((st, v["ok"].clone()), (StatusCode::OK, json!(true)));
     assert!(v["entries"].as_i64().unwrap() >= 4);
 }
+
+#[actix_web::test]
+async fn a_token_tied_to_a_hostname_is_spent_only_by_that_host() {
+    let db = support::TestDb::new();
+    let app = app(&db).await;
+    let admin = admin(&app).await;
+    let (st, _) = call(&app, TestRequest::post().uri("/api/v1/enrollment-tokens").cookie(admin.clone()).set_json(json!({"hostname": "bad host!"}))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "hostname is validated");
+    let (st, t) = call(&app, TestRequest::post().uri("/api/v1/enrollment-tokens").cookie(admin.clone()).set_json(json!({"label": "ansible", "hostname": "Web-02.Lan"}))).await;
+    assert_eq!(st, StatusCode::CREATED, "{t}");
+    assert_eq!(t["details"]["hostname"], "web-02.lan", "stored lowercase");
+    let token = t["token"].as_str().unwrap().to_string();
+    let kp = crypto::generate_rsa(2048).unwrap();
+    let enroll = |name: &str| {
+        let facts = json!({"hostname": name, "os_family": "linux", "distro": "Debian", "os_version": "12", "kernel": "6.1", "arch": "x86_64", "package_manager": "apt", "is_laptop": false, "on_battery": false, "ip_addresses": [], "agent_version": "0.1.0"});
+        TestRequest::post().uri("/api/v1/agent/enroll").set_json(json!({"token": token, "facts": facts, "public_key_pem": kp.public_pem}))
+    };
+    let (st, _) = call(&app, enroll("web-01.lan")).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "another host cannot use it...");
+    let (st, r) = call(&app, enroll("WEB-02.lan")).await;
+    assert_eq!(st, StatusCode::CREATED, "...and the refusal did not spend it: {r}");
+}

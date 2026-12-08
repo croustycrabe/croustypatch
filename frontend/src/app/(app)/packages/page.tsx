@@ -2,6 +2,7 @@
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import { Suspense, useEffect, useState } from 'react';
+import { SeverityBadge } from '@/components/SeverityBadge';
 import { Pager, usePageSize } from '@/components/Pager';
 import { Button, Chip, Drawer, Empty, Notice, PageHeader, SearchInput, Spinner, Table, Tag } from '@/components/ui';
 import { api } from '@/lib/api';
@@ -34,7 +35,7 @@ function HostsOf({ name, onChanged }: { name: string; onChanged: () => void }) {
           <tr key={h.host_id}>
             <td><Link href={`/host?id=${h.host_id}`}>{h.hostname}</Link></td>
             <td>{h.version}</td>
-            <td>{h.candidate ? <span className="row row--tight">{h.candidate}{h.is_security && <Tag tone="brick">{t('pkg.security')}</Tag>}</span> : <span className="muted">—</span>}</td>
+            <td>{h.candidate ? <span className="row row--tight">{h.candidate}{h.is_security && <Tag tone="brick">{t('pkg.security')}</Tag>}<SeverityBadge severity={h.severity} /></span> : <span className="muted">—</span>}</td>
           </tr>
         ))}
       </Table>
@@ -70,7 +71,7 @@ function Packages() {
         <Table head={[t('pkg.col.name'), t('pkg.col.hosts'), t('pkg.col.outdated'), t('pkg.col.latest')]} empty={list.data.total === 0 && <Empty>{t('pkg.none')}</Empty>}>
           {rows.map((p) => (
             <tr key={`${p.source}/${p.name}`} style={{ cursor: 'pointer' }} onClick={() => setOpen(p.name)}>
-              <td><button type="button" className="btn btn--ghost btn--sm" style={{ padding: 0, fontWeight: 700 }} onClick={() => setOpen(p.name)}>{p.name}</button> {p.security && <Tag tone="brick">{t('pkg.security')}</Tag>}{p.source !== 'system' && <span className="sub">{p.source}</span>}</td>
+              <td><button type="button" className="btn btn--ghost btn--sm" style={{ padding: 0, fontWeight: 700 }} onClick={() => setOpen(p.name)}>{p.name}</button> {p.security && <Tag tone="brick">{t('pkg.security')}</Tag>}{p.outdated > 0 && <> <SeverityBadge severity={p.severity} /></>}{p.source !== 'system' && <span className="sub">{p.source}</span>}</td>
               <td>{p.hosts}</td>
               <td>{p.outdated > 0 ? <b>{p.outdated}</b> : <span className="muted">0</span>}</td>
               <td>{p.latest ?? <span className="muted">—</span>}</td>

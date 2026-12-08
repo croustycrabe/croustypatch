@@ -29,6 +29,8 @@ export function DockerMigration({ target, onClose, onDone }: { target: Migration
   const [tplId, setTplId] = useState('');
   const [confirm, setConfirm] = useState(false);
   const [taskId, setTaskId] = useState<string | null>(null);
+  /** The rollback of the template the steps came from; dropped once steps are added, removed or moved (its index would be wrong). */
+  const [rb, setRb] = useState<{ steps: ShellStep[]; from: number } | null>(null);
 
   const open = !!target;
   const info = useApi<MigrationInfo>(target ? `/docker/migration?host_id=${target.host_id}&container=${encodeURIComponent(target.package)}&to=${encodeURIComponent(toSent)}` : null);
@@ -37,7 +39,7 @@ export function DockerMigration({ target, onClose, onDone }: { target: Migration
   // a new container: start from its suggested tag, with nothing in the editor
   useEffect(() => {
     if (!target) return;
-    setTo(target.suggested ?? ''); setToSent(target.suggested ?? ''); setSteps([]); setWarnings([]); setSource('manual'); setPlan(null); setTplId(''); setTaskId(null);
+    setTo(target.suggested ?? ''); setToSent(target.suggested ?? ''); setSteps([]); setWarnings([]); setSource('manual'); setPlan(null); setTplId(''); setTaskId(null); setRb(null);
     act.clearError(); ai.clearError();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [target?.host_id, target?.package]);
@@ -50,15 +52,15 @@ export function DockerMigration({ target, onClose, onDone }: { target: Migration
   const running = !!taskId && !TERMINAL.includes(task.data?.task.status ?? '');
   const finished = !!taskId && !running && !!task.data;
   const editable = !!d?.can_run && !taskId;
-  const load = (list: ShellStep[], src: 'manual' | 'ai' = 'manual', warn: string[][] = []) => { setSteps(list.map((s) => ({ ...s }))); setWarnings(warn); setSource(src); setPlan(null); };
+  const load = (list: ShellStep[], src: 'manual' | 'ai' = 'manual', warn: string[][] = [], undo: { steps: ShellStep[]; from: number } | null = null) => { setSteps(list.map((s) => ({ ...s }))); setWarnings(warn); setSource(src); setPlan(null); setRb(undo); };
   const set = (i: number, patch: Partial<ShellStep>) => setSteps(steps.map((s, j) => (j === i ? { ...s, ...patch } : s)));
   const move = (i: number, by: number) => {
     const j = i + by;
     if (j < 0 || j >= steps.length) return;
-    const n = [...steps]; [n[i], n[j]] = [n[j]!, n[i]!]; setSteps(n);
+    const n = [...steps]; [n[i], n[j]] = [n[j]!, n[i]!]; setSteps(n); setRb(null);
     const w = [...warnings]; [w[i], w[j]] = [w[j] ?? [], w[i] ?? []]; setWarnings(w);
   };
-  const remove = (i: number) => { setSteps(steps.filter((_, j) => j !== i)); setWarnings(warnings.filter((_, j) => j !== i)); };
+  const remove = (i: number) => { setSteps(steps.filter((_, j) => j !== i)); setWarnings(warnings.filter((_, j) => j !== i)); setRb(null); };
 
   const draft = () => ai.run(async () => {
     if (!target) return;
@@ -68,7 +70,7 @@ export function DockerMigration({ target, onClose, onDone }: { target: Migration
   });
   const run = () => act.run(async () => {
     if (!target) return;
-    const r = await api<{ task_id: string }>('POST', '/docker/shell', { host_id: target.host_id, container: target.package, steps, source });
+    const r = await api<{ task_id: string }>('POST', '/docker/shell', { host_id: target.host_id, container: target.package, steps, source, ...(rb && d?.auto_rollback && rb.steps.length > 0 && rb.from < steps.length ? { rollback: rb.steps, rollback_from: rb.from } : {}) });
     setConfirm(false);
     setTaskId(r.task_id);
   });
@@ -87,6 +89,7 @@ export function DockerMigration({ target, onClose, onDone }: { target: Migration
               {d.docker_module && !d.agent_ready && <Notice kind="error">{t('docker.mig.old_agent')}</Notice>}
               {!d.can_run && <Notice kind="info">{t('docker.mig.no_perm')}</Notice>}
               {d.problem && <Notice kind="info">{d.problem}</Notice>}
+              {d.advice.map((a, i) => <Notice key={i} kind="info">{a}</Notice>)}
               <Notice kind="info">{t('docker.mig.warn')}</Notice>
 
               <div className="form-grid">
@@ -101,8 +104,9 @@ export function DockerMigration({ target, onClose, onDone }: { target: Migration
                 </Field>
               </div>
               {tpl && <p className="muted" style={{ margin: 0 }}>{tpl.description}</p>}
+              {tpl && tpl.rollback.length > 0 && tpl.rollback_from < tpl.steps.length && <p className="field__hint" style={{ margin: 0 }}>{d.auto_rollback ? t('docker.mig.auto_rollback') : t('docker.mig.no_auto_rollback')}</p>}
               <div className="row">
-                <Button small disabled={!tpl || !!taskId} onClick={() => tpl && load(tpl.steps)}>{t('docker.mig.use')}</Button>
+                <Button small disabled={!tpl || !!taskId} onClick={() => tpl && load(tpl.steps, 'manual', [], tpl.rollback.length > 0 && tpl.rollback_from < tpl.steps.length ? { steps: tpl.rollback, from: tpl.rollback_from } : null)}>{t('docker.mig.use')}</Button>
                 <Button small disabled={!tpl || tpl.rollback.length === 0 || !!taskId} onClick={() => tpl && load(tpl.rollback)}>{t('docker.mig.use_rollback')}</Button>
                 {d.ai.available && d.can_run && (
                   <Button small variant="primary" icon={<MagicWand size={14} weight="bold" />} disabled={ai.pending || !!taskId || !d.templates.length} onClick={() => void draft()}>{ai.pending ? t('docker.mig.ai.working') : t('docker.mig.ai')}</Button>
@@ -137,7 +141,7 @@ export function DockerMigration({ target, onClose, onDone }: { target: Migration
                     {(warnings[i] ?? []).length > 0 && <span className="row row--tight">{warnings[i]!.map((w) => <Tag key={w} tone="danger">{tr('migwarn', w)}</Tag>)}</span>}
                   </div>
                 ))}
-                {editable && steps.length < 20 && <div><Button small icon={<Plus size={14} weight="bold" />} onClick={() => { setSteps([...steps, { title: '', command: '' }]); setWarnings([...warnings, []]); }}>{t('docker.mig.add')}</Button></div>}
+                {editable && steps.length < 20 && <div><Button small icon={<Plus size={14} weight="bold" />} onClick={() => { setRb(null); setSteps([...steps, { title: '', command: '' }]); setWarnings([...warnings, []]); }}>{t('docker.mig.add')}</Button></div>}
               </section>
 
               {act.error && <Notice kind="error">{act.error}</Notice>}

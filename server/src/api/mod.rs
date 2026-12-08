@@ -10,6 +10,8 @@ mod mcp;
 pub mod agent_dist;
 pub(crate) mod notifications;
 mod docker;
+mod docker_advice;
+mod integrations;
 mod docker_registries;
 mod docker_shell;
 mod reports;
@@ -43,6 +45,12 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("/auth/password", web::post().to(auth::change_password))
             .route("/auth/language", web::put().to(auth::set_language))
             .route("/auth/profile", web::patch().to(auth::update_profile))
+            .route("/auth/login/2fa", web::post().to(crate::mfa::verify_login))
+            .route("/auth/2fa", web::get().to(crate::mfa::status))
+            .route("/auth/2fa/setup", web::post().to(crate::mfa::setup))
+            .route("/auth/2fa/enable", web::post().to(crate::mfa::enable))
+            .route("/auth/2fa/disable", web::post().to(crate::mfa::disable))
+            .route("/users/{id}/2fa", web::delete().to(crate::mfa::admin_reset))
             .route("/dashboard/layout", web::get().to(auth::get_layout))
             .route("/dashboard/layout", web::put().to(auth::put_layout))
             .route("/dashboard", web::get().to(system::dashboard))
@@ -52,6 +60,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("/users/{id}", web::patch().to(admin::update_user))
             .route("/users/{id}", web::delete().to(admin::delete_user))
             .route("/roles", web::get().to(admin::list_roles))
+            .route("/roles/permissions", web::get().to(admin::role_permissions))
             .route("/roles", web::post().to(admin::create_role))
             .route("/roles/{id}", web::put().to(admin::update_role))
             .route("/roles/{id}", web::delete().to(admin::delete_role))
@@ -59,6 +68,11 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("/settings", web::get().to(admin::get_settings))
             .route("/settings/{key}", web::put().to(admin::put_setting))
             .route("/ai/test", web::post().to(ai::test))
+            .route("/integrations/wazuh/test", web::post().to(integrations::test))
+            .route("/integrations/wazuh/sync", web::post().to(integrations::sync))
+            .route("/integrations/wazuh/status", web::get().to(integrations::status))
+            .route("/hosts/{id}/findings", web::get().to(integrations::host_findings))
+            .route("/hosts/{id}/wazuh-agent", web::put().to(integrations::set_agent))
             .route("/portal/apps", web::get().to(portal::list))
             .route("/portal/apps", web::post().to(portal::create))
             .route("/portal/apps/{id}", web::put().to(portal::update))
@@ -106,6 +120,8 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("/docker/migration", web::get().to(docker_shell::migration))
             .route("/docker/shell", web::post().to(docker_shell::run))
             .route("/docker/migration-plan", web::post().to(docker_shell::plan))
+            .route("/docker/{host_id}/{container}/advice", web::get().to(docker_advice::get))
+            .route("/docker/{host_id}/{container}/advice/ai", web::post().to(docker_advice::ask_ai))
             .route("/docker/registries", web::get().to(docker_registries::list))
             .route("/docker/registries", web::put().to(docker_registries::put))
             .route("/packages", web::get().to(packages::list_packages))

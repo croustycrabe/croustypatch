@@ -602,6 +602,49 @@ check('and filtered to errors', (await p.locator('.tbl tbody tr').count()) === 0
   sql(`update settings set value = '{"mode": "connected"}' where key='connectivity'`);
 }
 
+// ---- 0.11: Roles page with the permission matrix
+{
+  const api = (method, url, body) => p.evaluate(async ([m, u, b]) => { const r = await fetch(`/api/v1${u}`, { method: m, headers: { 'content-type': 'application/json' }, body: b ? JSON.stringify(b) : undefined }); return r.status === 204 ? null : r.json(); }, [method, url, body]);
+  await p.goto(`${BASE}/roles/`); await p.waitForSelector('[data-role=operator]');
+  check('the Roles page lists the built-in roles with their account count', (await p.locator('[data-role=super_admin]').count()) === 1 && /^\d+$/.test((await p.locator('[data-role=super_admin] [data-testid=role-users]').textContent()) ?? ''));
+  check('Roles is in the sidebar for an admin', (await p.locator('.sidebar a[href*="/roles"]').count()) >= 1);
+  await p.click('[data-role=operator] button:has-text("Dupliquer")'); await p.waitForSelector('[data-testid=perm-matrix]');
+  check('duplicating a built-in role opens an editable copy named after it', (await p.locator('dialog[open] input[required]').first().inputValue()).startsWith('operator'));
+  const catRows = await p.locator('[data-testid=perm-matrix] tbody tr').count();
+  const served = (await api('GET', '/roles/permissions')).resources.length;
+  check('the matrix rows come from the server catalogue', catRows === served && catRows >= 12, `${catRows}/${served}`);
+  check('the copy shows what the operator really grants', (await p.locator('input[aria-label="hosts:write"]').isChecked()) && !(await p.locator('input[aria-label="hosts:delete"]').isChecked()));
+  await p.fill('dialog[open] input[required]', 'e2e-custom');
+  await p.check('input[aria-label="hosts:delete"]');
+  const scope = p.locator('[data-testid=group-scope]');
+  if (await scope.count()) {
+    await scope.locator('input[type=checkbox]').uncheck();
+    await scope.locator('select').first().selectOption('write');
+  }
+  await p.click('dialog[open] button[type=submit]'); await p.waitForSelector('[data-role=e2e-custom]');
+  const saved = (await api('GET', '/roles')).find((r) => r.name === 'e2e-custom');
+  check('the custom role is saved with its permissions', saved.permissions.includes('hosts:delete') && saved.permissions.includes('hosts:write') && !saved.builtin, saved.permissions.join(','));
+  if ('all_groups' in saved) check('and its group scope', saved.all_groups === false && saved.group_access.length === 1 && saved.group_access[0].access === 'write');
+  // no permission at all needs a confirmation
+  await p.click('[data-role=e2e-custom] button:has-text("Modifier")'); await p.waitForSelector('[data-testid=perm-matrix]');
+  for (const b of await p.locator('[data-testid=perm-matrix] tbody input[aria-label$=":*"]').all()) await b.uncheck();
+  await p.click('dialog[open] button[type=submit]');
+  await p.waitForSelector('text=aucune permission', { timeout: 4000 }).catch(() => {});
+  check('saving a role without any permission asks for confirmation first', (await p.locator('text=aucune permission').count()) >= 1);
+  await p.click('dialog[open] button:has-text("Annuler")'); await p.click('dialog[open] button:has-text("Fermer")');
+  // deleting a role that accounts use is refused with the reason
+  const op1 = (await api('GET', '/users')).find((x) => x.username === 'op1');
+  const roleId = (n) => api('GET', '/roles').then((rs) => rs.find((r) => r.name === n).id);
+  await api('PATCH', `/users/${op1.id}`, { role_id: await roleId('e2e-custom') });
+  await p.reload(); await p.waitForFunction(() => document.querySelector('[data-role=e2e-custom] [data-testid=role-users]')?.textContent === '1');
+  await p.click('[data-role=e2e-custom] button:has-text("Supprimer")');
+  check('deleting a role with accounts is refused and says why', (await p.locator('.alert--error:has-text("attribué à 1 compte")').count()) === 1);
+  await api('PATCH', `/users/${op1.id}`, { role_id: await roleId('operator') });
+  await p.reload(); await p.waitForFunction(() => document.querySelector('[data-role=e2e-custom] [data-testid=role-users]')?.textContent === '0');
+  await p.click('[data-role=e2e-custom] button:has-text("Supprimer")'); await p.click('dialog[open] button:has-text("Confirmer")');
+  await p.waitForFunction(() => !document.querySelector('[data-role=e2e-custom]'), null, { timeout: 5000 }).then(() => check('once nobody uses it, the role can be deleted', true), () => check('once nobody uses it, the role can be deleted', false));
+}
+
 // ---- language + logout
 await p.goto(`${BASE}/`); await p.waitForSelector('.stat'); await p.click('.topbar .lang button:has-text("en")'); await p.waitForTimeout(300);
 check('language toggle switches the whole interface', await p.locator('.sidebar a:has-text("hosts")').count() === 1 && await p.locator('button:has-text("Add agent")').count() >= 2);
@@ -613,6 +656,7 @@ await p.goto(`${BASE}/hosts/`); await p.waitForURL(/\/login\/?$/); check('protec
 const o = await open(); await login(o, 'op1', 'operator-new-password-1'); await o.waitForSelector('.sidebar');
 check('operator does not get an "Add agent" button', await o.locator('button:has-text("Ajouter un agent")').count() === 0);
 check('operator does not see account management', await o.locator('.sidebar a:has-text("comptes")').count() === 0);
+check('operator does not see the Roles page either', await o.locator('.sidebar a[href*="/roles"]').count() === 0);
 await o.goto(`${BASE}/hosts/`); await o.waitForSelector('.tbl'); check('operator can still see hosts', (await o.locator('.tbl tbody tr').count()) >= 3);
 
 console.log(res.join('\n'));

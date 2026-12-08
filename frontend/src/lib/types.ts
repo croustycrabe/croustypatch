@@ -9,6 +9,32 @@ export interface Me {
   language: Lang;
   must_change_password: boolean;
   email?: string | null;
+  /** two-factor authentication is on for this account */
+  two_factor?: boolean;
+  /** false for single sign-on accounts (their identity provider handles MFA) */
+  two_factor_available?: boolean;
+  /** security.require_2fa is on and this account has not enrolled yet: the UI sends it to /two-factor/ */
+  mfa_enroll_required?: boolean;
+}
+
+/** POST /auth/login answers this instead of a session when the account has 2FA. */
+export interface MfaChallenge {
+  mfa_required: true;
+  mfa_token: string;
+}
+
+export interface TwoFactorStatus {
+  available: boolean;
+  enabled: boolean;
+  pending: boolean;
+  recovery_remaining: number;
+  required: boolean;
+}
+
+export interface TwoFactorSetup {
+  secret: string;
+  uri: string;
+  issuer: string;
 }
 
 export interface Host {
@@ -67,6 +93,7 @@ export interface HostPackage {
   candidate: string | null;
   is_security: boolean;
   cves: string[];
+  severity?: Severity;
 }
 
 export interface HostGroup {
@@ -166,6 +193,10 @@ export interface DockerData {
     latest: { tag: string; major: boolean; same_major: string | null; apply?: { mode: 'file' | 'manual'; file?: string; reason?: string; already?: boolean } } | null;
     /** What the agent's registry checks found: `digest` ok / pinned / offline / error: …; `tags` listed / probed / not_version / pinned / offline / error: … */
     check?: { digest: string; tags: string } | null;
+    /** 0.11 (absent on old servers): advisor summary, what the update needs, and the floating-tag pin the agent found. */
+    advice_count?: AdviceCount;
+    update_kind?: 'version' | 'migration';
+    pin?: { tag: string; same_digest: boolean } | null;
   }[];
 }
 
@@ -290,6 +321,7 @@ export interface UserRow {
   is_fallback_admin: boolean;
   disabled: boolean;
   must_change_password: boolean;
+  two_factor?: boolean;
   last_login_at: string | null;
 }
 
@@ -299,6 +331,19 @@ export interface Role {
   description: string;
   permissions: string[];
   builtin: boolean;
+  /** Machine-group scope (set by the server); absent on older servers. */
+  all_groups?: boolean;
+  group_access?: GroupAccess[];
+}
+
+export interface GroupAccess {
+  group_id: string;
+  access: 'read' | 'write';
+}
+
+/** GET /roles/permissions: every resource and the actions the server checks. */
+export interface PermissionCatalogue {
+  resources: { resource: string; actions: string[] }[];
 }
 
 export interface Modules {
@@ -328,11 +373,18 @@ export interface Layout {
   widgets: { id: string; visible: boolean; size: 'xs' | 'sm' | 'md' | 'lg' }[];
 }
 
+/** One AI endpoint. `simple` = cheap model (risk validation), `complex` = stronger model (Docker upgrade plans). The key is never returned: `api_key_set` says one is stored. */
+export interface AiProfile { id: string; name: string; tier: 'simple' | 'complex'; base_url: string; model: string; api_key: string; api_key_set?: boolean; enabled: boolean; timeout_secs?: number }
+export interface AiSettings { profiles: AiProfile[]; use: { context_validation?: string; docker_upgrade?: string; docker_advice?: string } }
+
 export interface Settings {
   modules: Modules;
-  ai: { enabled: boolean; provider: string; base_url: string; model: string; api_key: string; api_key_set?: boolean };
+  ai: AiSettings;
   connectivity: { mode: 'connected' | 'air_gapped' };
   agent: { heartbeat_secs: number };
+  security: { require_2fa: boolean };
+  /** Absent when the caller lacks integrations:read. */
+  integrations?: IntegrationsSettings;
   /** What stays reachable while a host is isolated, besides the server. */
   isolation: { keep_ssh: boolean; ssh_port: number; ssh_sources: string[] };
 }
@@ -344,6 +396,7 @@ export interface PackageRow {
   outdated: number;
   security: boolean;
   latest: string | null;
+  severity: Severity;
 }
 
 export interface PackageHost {
@@ -353,6 +406,7 @@ export interface PackageHost {
   candidate: string | null;
   is_security: boolean;
   cves: string[];
+  severity: Severity;
 }
 
 
@@ -364,11 +418,15 @@ export interface LogEntry { ts: string; source: 'tasks' | 'notifications' | 'rep
 
 /** One command of the Docker migration console. */
 export interface ShellStep { title: string; command: string }
-export interface MigrationTemplate { id: string; title: string; description: string; steps: ShellStep[]; rollback: ShellStep[] }
+export interface MigrationTemplate { id: string; title: string; description: string; steps: ShellStep[]; rollback: ShellStep[]; rollback_from: number }
 /** GET /docker/migration: the prebuilt lines for a container and what this user, host and server can do with them. */
 export interface MigrationInfo {
   container: string; image: string; suggested: string | null; to: string; family: string;
   can_run: boolean; docker_module: boolean; agent_ready: boolean; ai: { available: boolean };
+  /** The agent puts things back by itself when a step fails after the first change (agents 0.10.1+). */
+  auto_rollback: boolean;
+  /** What to know before using these templates (same major version, PostgreSQL 18 mount, Supabase…). */
+  advice: string[];
   templates: MigrationTemplate[]; problem?: string;
 }
 /** POST /docker/migration-plan: a draft written by the AI provider, to be read before anything runs. */
@@ -381,3 +439,47 @@ export interface DockerRegistries {
   /** Offline without a local registry: the Docker features are not available. */
   blocked: boolean; problem: string | null;
 }
+
+// ---- 0.11.0 built-in severity (agent C) ----
+/** Severity of a pending package update, lowercase as served by the API. */
+export type Severity = 'none' | 'low' | 'medium' | 'high' | 'critical';
+
+// --- 0.11.0 Wazuh integration (agent W)
+/** The password is never returned: `password_set` says one is stored; send it empty to keep it. */
+export interface WazuhSettings { enabled: boolean; indexer_url: string; username: string; password: string; password_set?: boolean; ca_pem: string; verify_tls: boolean; interval_minutes: number }
+export interface IntegrationsSettings { wazuh: WazuhSettings }
+export interface WazuhStatus {
+  enabled: boolean;
+  last_sync_at: string | null;
+  ok: boolean | null;
+  error: string;
+  findings: number;
+  matched_hosts: number;
+  unmatched_agents: { id: string; name: string; findings: number }[];
+}
+export interface WazuhTestResult { ok: boolean; version?: string; agents?: number; error?: string }
+export interface HostFinding {
+  cve_id: string;
+  package: string;
+  installed_version: string;
+  severity: string;
+  cvss: number | null;
+  exploited: boolean;
+  summary: string;
+  source: string;
+  first_seen: string;
+  last_seen: string;
+}
+/** Manual Wazuh agent id of a host (declaration merging with the Host above). */
+export interface Host { wazuh_agent_id?: string | null }
+
+// ---- 0.11.0 Docker advisor (docs/docker-advice-contract.md)
+export type AdviceSeverity = 'info' | 'low' | 'medium' | 'high';
+export type AdviceCount = Partial<Record<AdviceSeverity, number>>;
+export interface AdviceFinding {
+  id: string; severity: AdviceSeverity; title: string; detail: string;
+  fix: null | { kind: 'pin_tag'; tag: string } | { kind: 'snippet'; yaml: string };
+}
+export interface AdviceAiReview { at: string; model?: string; text: string; suggestions?: { title: string; detail?: string; yaml?: string }[] }
+/** GET /docker/{host_id}/{container}/advice */
+export interface DockerAdviceData { findings: AdviceFinding[]; update_kind?: 'version' | 'migration'; ai: { available: boolean }; ai_review: AdviceAiReview | null }

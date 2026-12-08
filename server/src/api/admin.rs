@@ -4,7 +4,7 @@ use crate::auth::{check_password_policy, json_strings, AuthUser};
 use crate::crypto::hash_password;
 use crate::error::{ApiError, ApiResult};
 use crate::models::{Role, User};
-use crate::schema::{roles, settings, users};
+use crate::schema::{host_groups, role_group_access, roles, settings, users};
 use crate::state::AppState;
 use actix_web::{web, HttpResponse};
 use chrono::Utc;
@@ -17,8 +17,24 @@ use uuid::Uuid;
 
 pub async fn list_users(state: web::Data<AppState>, user: AuthUser) -> ApiResult<HttpResponse> {
     user.require("users:read")?;
-    let rows: Vec<User> = state.db(|c| Ok(users::table.order(users::username.asc()).select(User::as_select()).load(c)?)).await?;
-    Ok(HttpResponse::Ok().json(rows))
+    let (rows, mfa): (Vec<User>, std::collections::HashMap<Uuid, bool>) = state
+        .db(|c| {
+            let rows: Vec<User> = users::table.order(users::username.asc()).select(User::as_select()).load(c)?;
+            let mfa: Vec<(Uuid, bool)> = users::table.select((users::id, users::totp_enabled)).load(c)?;
+            Ok((rows, mfa.into_iter().collect()))
+        })
+        .await?;
+    // `two_factor` is added next to the row so the `User` model (shared with other screens) stays unchanged.
+    let out: Vec<Value> = rows
+        .into_iter()
+        .map(|u| {
+            let tf = mfa.get(&u.id).copied().unwrap_or(false);
+            let mut v = serde_json::to_value(&u).unwrap_or_default();
+            v["two_factor"] = json!(tf);
+            v
+        })
+        .collect();
+    Ok(HttpResponse::Ok().json(out))
 }
 
 #[derive(Deserialize)]
@@ -129,10 +145,36 @@ pub async fn delete_user(state: web::Data<AppState>, user: AuthUser, path: web::
 
 // ------------------------------------------------------------------------ roles
 
+/// A role as the API shows it: its columns plus `group_access` (`[{group_id, access}]`, `read` or `write`).
+fn role_json(c: &mut PgConnection, r: &Role) -> ApiResult<Value> {
+    let mut v = serde_json::to_value(r).map_err(ApiError::internal)?;
+    v["group_access"] = crate::scope::grants_json(c, r.id)?;
+    Ok(v)
+}
+
 pub async fn list_roles(state: web::Data<AppState>, user: AuthUser) -> ApiResult<HttpResponse> {
     user.require("roles:read")?;
-    let rows: Vec<Role> = state.db(|c| Ok(roles::table.order(roles::name.asc()).select(Role::as_select()).load(c)?)).await?;
-    Ok(HttpResponse::Ok().json(rows))
+    let out: Vec<Value> = state
+        .db(|c| {
+            let rows: Vec<Role> = roles::table.order(roles::name.asc()).select(Role::as_select()).load(c)?;
+            rows.iter().map(|r| role_json(c, r)).collect::<ApiResult<Vec<_>>>()
+        })
+        .await?;
+    Ok(HttpResponse::Ok().json(out))
+}
+
+#[derive(Deserialize, Clone)]
+pub struct GroupGrant {
+    group_id: Uuid,
+    /// `read` or `write` (write implies read).
+    access: String,
+}
+
+/// The permission catalogue: every resource and the actions the server really checks.
+pub async fn role_permissions(user: AuthUser) -> ApiResult<HttpResponse> {
+    user.require("roles:read")?;
+    let resources: Vec<Value> = crate::auth::PERMISSION_CATALOGUE.iter().map(|(r, a)| json!({"resource": r, "actions": a})).collect();
+    Ok(HttpResponse::Ok().json(json!({"resources": resources})))
 }
 
 #[derive(Deserialize)]
@@ -141,6 +183,52 @@ pub struct RoleBody {
     #[serde(default)]
     description: String,
     permissions: Vec<String>,
+    /// Does the role see every machine group (the default)? When false only the groups in `group_access` are reachable.
+    #[serde(default = "yes")]
+    all_groups: bool,
+    #[serde(default)]
+    group_access: Vec<GroupGrant>,
+}
+fn yes() -> bool {
+    true
+}
+
+fn check_grants(c: &mut PgConnection, user: &AuthUser, all_groups: bool, grants: &[GroupGrant]) -> ApiResult<()> {
+    if grants.len() > 500 {
+        return Err(ApiError::bad("at most 500 group grants"));
+    }
+    if let Some(g) = grants.iter().find(|g| !matches!(g.access.as_str(), "read" | "write")) {
+        return Err(ApiError::bad(format!("group access must be read or write, not {}", g.access)));
+    }
+    let mut ids: Vec<Uuid> = grants.iter().map(|g| g.group_id).collect();
+    ids.sort();
+    ids.dedup();
+    if ids.len() != grants.len() {
+        return Err(ApiError::bad("a group appears twice in group_access"));
+    }
+    let found: i64 = host_groups::table.filter(host_groups::id.eq_any(&ids)).count().get_result(c)?;
+    if found != ids.len() as i64 {
+        return Err(ApiError::bad("group_access names a group that does not exist"));
+    }
+    // You cannot hand out more reach than you have.
+    if all_groups {
+        return user.require_all_groups();
+    }
+    for g in grants {
+        let ok = if g.access == "write" { user.group_writable(g.group_id) } else { user.group_visible(g.group_id) };
+        if !ok {
+            return Err(ApiError::forbidden("you cannot grant access to a group you do not hold"));
+        }
+    }
+    Ok(())
+}
+
+fn save_grants(c: &mut PgConnection, role: Uuid, grants: &[GroupGrant]) -> ApiResult<()> {
+    diesel::delete(role_group_access::table.filter(role_group_access::role_id.eq(role))).execute(c)?;
+    for g in grants {
+        diesel::insert_into(role_group_access::table).values((role_group_access::role_id.eq(role), role_group_access::group_id.eq(g.group_id), role_group_access::access.eq(&g.access))).execute(c)?;
+    }
+    Ok(())
 }
 
 fn check_permissions(perms: &[String]) -> ApiResult<()> {
@@ -161,8 +249,14 @@ fn ensure_can_grant(user: &AuthUser, perms: &[String]) -> ApiResult<()> {
 
 /// A user may only be given a role whose permissions the caller already holds.
 fn ensure_can_assign_role(c: &mut PgConnection, user: &AuthUser, role_id: Uuid) -> ApiResult<()> {
-    let perms: Value = roles::table.find(role_id).select(roles::permissions).first(c).map_err(|_| ApiError::bad("unknown role"))?;
-    ensure_can_grant(user, &json_strings(&perms))
+    let (perms, name, all_groups): (Value, String, bool) = roles::table.find(role_id).select((roles::permissions, roles::name, roles::all_groups)).first(c).map_err(|_| ApiError::bad("unknown role"))?;
+    ensure_can_grant(user, &json_strings(&perms))?;
+    // ... nor more machine groups than you reach
+    let target = crate::scope::Scope::load(c, role_id, all_groups || name == "super_admin")?;
+    if !user.all_groups() && (target.all || target.read.iter().any(|g| !user.group_visible(*g)) || target.write.iter().any(|g| !user.group_writable(*g))) {
+        return Err(ApiError::forbidden("that role reaches machine groups you do not hold"));
+    }
+    Ok(())
 }
 
 pub async fn create_role(state: web::Data<AppState>, user: AuthUser, body: web::Json<RoleBody>) -> ApiResult<HttpResponse> {
@@ -171,17 +265,21 @@ pub async fn create_role(state: web::Data<AppState>, user: AuthUser, body: web::
     name_ok("name", &b.name)?;
     check_permissions(&b.permissions)?;
     ensure_can_grant(&user, &b.permissions)?;
-    let role: Role = state
+    let out: Value = state
         .db(move |c| {
-            let r: Role = diesel::insert_into(roles::table)
-                .values((roles::name.eq(b.name.trim()), roles::description.eq(&b.description), roles::permissions.eq(json!(b.permissions))))
-                .returning(Role::as_returning())
-                .get_result(c)?;
-            audit::record(c, Event::new(&user.username, "role.created").target("role", &r.id.to_string()).details(json!({"name": r.name, "permissions": r.permissions})).ip(&user.ip))?;
-            Ok(r)
+            c.transaction::<_, ApiError, _>(|c| {
+                check_grants(c, &user, b.all_groups, &b.group_access)?;
+                let r: Role = diesel::insert_into(roles::table)
+                    .values((roles::name.eq(b.name.trim()), roles::description.eq(&b.description), roles::permissions.eq(json!(b.permissions)), roles::all_groups.eq(b.all_groups)))
+                    .returning(Role::as_returning())
+                    .get_result(c)?;
+                save_grants(c, r.id, &b.group_access)?;
+                audit::record(c, Event::new(&user.username, "role.created").target("role", &r.id.to_string()).details(json!({"name": r.name, "permissions": r.permissions, "all_groups": r.all_groups, "group_access": b.group_access.iter().map(|g| json!({"group_id": g.group_id, "access": g.access})).collect::<Vec<_>>()})).ip(&user.ip))?;
+                role_json(c, &r)
+            })
         })
         .await?;
-    Ok(HttpResponse::Created().json(role))
+    Ok(HttpResponse::Created().json(out))
 }
 
 pub async fn update_role(state: web::Data<AppState>, user: AuthUser, path: web::Path<Uuid>, body: web::Json<RoleBody>) -> ApiResult<HttpResponse> {
@@ -191,18 +289,22 @@ pub async fn update_role(state: web::Data<AppState>, user: AuthUser, path: web::
     name_ok("name", &b.name)?;
     check_permissions(&b.permissions)?;
     ensure_can_grant(&user, &b.permissions)?;
-    let role: Role = state
+    let out: Value = state
         .db(move |c| {
-            let builtin: bool = roles::table.find(id).select(roles::builtin).first(c).map_err(|_| ApiError::NotFound("role"))?;
-            if builtin {
-                return Err(ApiError::bad("built-in roles cannot be edited; create a custom role instead"));
-            }
-            let r: Role = diesel::update(roles::table.find(id)).set((roles::name.eq(b.name.trim()), roles::description.eq(&b.description), roles::permissions.eq(json!(b.permissions)))).returning(Role::as_returning()).get_result(c)?;
-            audit::record(c, Event::new(&user.username, "role.updated").target("role", &id.to_string()).details(json!({"permissions": r.permissions})).ip(&user.ip))?;
-            Ok(r)
+            c.transaction::<_, ApiError, _>(|c| {
+                let builtin: bool = roles::table.find(id).select(roles::builtin).first(c).map_err(|_| ApiError::NotFound("role"))?;
+                if builtin {
+                    return Err(ApiError::bad("built-in roles cannot be edited; create a custom role instead"));
+                }
+                check_grants(c, &user, b.all_groups, &b.group_access)?;
+                let r: Role = diesel::update(roles::table.find(id)).set((roles::name.eq(b.name.trim()), roles::description.eq(&b.description), roles::permissions.eq(json!(b.permissions)), roles::all_groups.eq(b.all_groups))).returning(Role::as_returning()).get_result(c)?;
+                save_grants(c, id, &b.group_access)?;
+                audit::record(c, Event::new(&user.username, "role.updated").target("role", &id.to_string()).details(json!({"permissions": r.permissions, "all_groups": r.all_groups, "group_access": b.group_access.iter().map(|g| json!({"group_id": g.group_id, "access": g.access})).collect::<Vec<_>>()})).ip(&user.ip))?;
+                role_json(c, &r)
+            })
         })
         .await?;
-    Ok(HttpResponse::Ok().json(role))
+    Ok(HttpResponse::Ok().json(out))
 }
 
 pub async fn delete_role(state: web::Data<AppState>, user: AuthUser, path: web::Path<Uuid>) -> ApiResult<HttpResponse> {
@@ -214,6 +316,10 @@ pub async fn delete_role(state: web::Data<AppState>, user: AuthUser, path: web::
             if builtin {
                 return Err(ApiError::bad("built-in roles cannot be deleted"));
             }
+            let assigned: i64 = users::table.filter(users::role_id.eq(id)).count().get_result(c)?;
+            if assigned > 0 {
+                return Err(ApiError::bad(format!("this role is assigned to {assigned} user(s): move them to another role first")));
+            }
             diesel::delete(roles::table.find(id)).execute(c)?;
             audit::record(c, Event::new(&user.username, "role.deleted").target("role", &id.to_string()).ip(&user.ip))
         })
@@ -224,15 +330,17 @@ pub async fn delete_role(state: web::Data<AppState>, user: AuthUser, path: web::
 // ---------------------------------------------------------------------- settings
 
 /// Settings whose value is encrypted at rest and never returned in clear.
-const SECRET_KEYS: &[&str] = &["ai"];
-const KNOWN_KEYS: &[&str] = &["modules", "ai", "connectivity", "agent", "isolation"];
+const SECRET_KEYS: &[&str] = &["ai", "integrations"];
+const KNOWN_KEYS: &[&str] = &["modules", "ai", "connectivity", "agent", "isolation", "security", "integrations"];
 
 pub fn default_setting(key: &str) -> Value {
     match key {
         "modules" => json!({ "docker": false, "helper_script": false, "portal": false, "portal_updates": false, "notifications": false, "eco": true }),
-        "ai" => json!({ "enabled": false, "provider": "openai_compatible", "base_url": "", "model": "", "api_key": "" }),
+        "ai" => json!({ "profiles": [], "use": {} }),
         "connectivity" => json!({ "mode": "connected" }),
         "agent" => json!({ "heartbeat_secs": 60 }),
+        "security" => json!({ "require_2fa": false }),
+        "integrations" => json!({ "wazuh": crate::integrations::wazuh::WazuhConfig::default_json() }),
         "isolation" => serde_json::to_value(croustypatch_common::protocol::IsolationSettings::default()).unwrap_or_default(),
         _ => json!({}),
     }
@@ -243,21 +351,38 @@ pub fn load_setting(c: &mut PgConnection, state: &AppState, key: &str) -> ApiRes
     let row: Option<(Value, bool)> = settings::table.find(key).select((settings::value, settings::encrypted)).first(c).optional()?;
     match row {
         None => Ok(default_setting(key)),
-        Some((v, false)) => Ok(v),
+        Some((v, false)) => Ok(normalize(key, v)),
         Some((v, true)) => {
             let ct = v.get("ct").and_then(|x| x.as_str()).ok_or_else(|| ApiError::internal("malformed encrypted setting"))?;
             let plain = state.master.decrypt_string(ct).map_err(ApiError::internal)?;
-            serde_json::from_str(&plain).map_err(ApiError::internal)
+            serde_json::from_str(&plain).map_err(ApiError::internal).map(|v| normalize(key, v))
         }
     }
 }
 
+fn normalize(key: &str, v: Value) -> Value {
+    match key {
+        "ai" => crate::ai::normalize_setting(&v),
+        "integrations" => crate::integrations::wazuh::normalize_setting(&v),
+        _ => v,
+    }
+}
+
 fn mask(key: &str, mut v: Value) -> Value {
+    if key == "integrations" {
+        if let Some(o) = v.get_mut("wazuh").and_then(|w| w.as_object_mut()) {
+            let set = o.get("password").and_then(|k| k.as_str()).is_some_and(|k| !k.is_empty());
+            o.insert("password".into(), json!(""));
+            o.insert("password_set".into(), json!(set));
+        }
+    }
     if key == "ai" {
-        if let Some(o) = v.as_object_mut() {
-            let set = o.get("api_key").and_then(|k| k.as_str()).is_some_and(|k| !k.is_empty());
-            o.insert("api_key".into(), json!(""));
-            o.insert("api_key_set".into(), json!(set));
+        for p in v.get_mut("profiles").and_then(|p| p.as_array_mut()).into_iter().flatten() {
+            if let Some(o) = p.as_object_mut() {
+                let set = o.get("api_key").and_then(|k| k.as_str()).is_some_and(|k| !k.is_empty());
+                o.insert("api_key".into(), json!(""));
+                o.insert("api_key_set".into(), json!(set));
+            }
         }
     }
     v
@@ -276,6 +401,10 @@ pub async fn get_settings(state: web::Data<AppState>, user: AuthUser) -> ApiResu
         .db(move |c| {
             let mut m = serde_json::Map::new();
             for k in KNOWN_KEYS {
+                // the Wazuh URL, user and CA belong to those who may read integrations
+                if *k == "integrations" && !user.can("integrations:read") {
+                    continue;
+                }
                 m.insert((*k).into(), mask(k, load_setting(c, &st, k)?));
             }
             Ok(Value::Object(m))
@@ -285,8 +414,8 @@ pub async fn get_settings(state: web::Data<AppState>, user: AuthUser) -> ApiResu
 }
 
 pub async fn put_setting(state: web::Data<AppState>, user: AuthUser, path: web::Path<String>, body: web::Json<Value>) -> ApiResult<HttpResponse> {
-    user.require("settings:write")?;
     let key = path.into_inner();
+    user.require(if key == "integrations" { "integrations:write" } else { "settings:write" })?;
     if !KNOWN_KEYS.contains(&key.as_str()) {
         return Err(ApiError::bad("unknown setting"));
     }
@@ -295,6 +424,10 @@ pub async fn put_setting(state: web::Data<AppState>, user: AuthUser, path: web::
         return Err(ApiError::bad("setting must be a JSON object"));
     }
     validate_setting(&key, &value)?;
+    if key == "integrations" {
+        // the secret may be left empty (kept), the rest must still be consistent
+        crate::integrations::wazuh::validate_setting(&value)?;
+    }
     // Agents carry the isolation rules themselves (a double failure isolates the host without asking the server).
     let push_to_agents = key == "isolation" || key == "connectivity";
     let st = state.clone();
@@ -303,13 +436,28 @@ pub async fn put_setting(state: web::Data<AppState>, user: AuthUser, path: web::
             // offline mode and the Docker module need a local registry (Settings > Docker registries)
             crate::docker_registry::check_setting_change(c, &key, &value)?;
             // An empty api_key in an update means "keep the stored one".
+            // Per profile, matched by id. A legacy-shaped body is migrated first.
             if key == "ai" {
-                let kept = value.get("api_key").and_then(|k| k.as_str()).is_none_or(str::is_empty);
-                if kept {
-                    let old = load_setting(c, &st, "ai")?;
-                    value["api_key"] = old.get("api_key").cloned().unwrap_or(json!(""));
+                value = crate::ai::normalize_setting(&value);
+                let old = load_setting(c, &st, "ai")?;
+                for p in value["profiles"].as_array_mut().into_iter().flatten() {
+                    let kept = p.get("api_key").and_then(|k| k.as_str()).is_none_or(str::is_empty);
+                    if kept {
+                        let prev = old["profiles"].as_array().and_then(|a| a.iter().find(|o| o["id"] == p["id"])).and_then(|o| o.get("api_key")).cloned();
+                        p["api_key"] = prev.unwrap_or(json!(""));
+                    }
+                    p.as_object_mut().map(|o| o.remove("api_key_set"));
                 }
-                value.as_object_mut().map(|o| o.remove("api_key_set"));
+            }
+            if key == "integrations" {
+                value = crate::integrations::wazuh::normalize_setting(&value);
+                let old = load_setting(c, &st, "integrations")?;
+                if value["wazuh"]["password"].as_str().is_none_or(str::is_empty) {
+                    value["wazuh"]["password"] = old["wazuh"]["password"].clone();
+                }
+                if let Some(o) = value["wazuh"].as_object_mut() {
+                    o.remove("password_set");
+                }
             }
             let encrypted = SECRET_KEYS.contains(&key.as_str());
             let stored = if encrypted { json!({ "ct": st.master.encrypt(value.to_string().as_bytes()) }) } else { value.clone() };
@@ -340,6 +488,34 @@ fn validate_setting(key: &str, v: &Value) -> ApiResult<()> {
                 return Err(ApiError::bad("module flags must be booleans"));
             }
         }
+        "ai" => {
+            let n = crate::ai::normalize_setting(v);
+            let ps = n["profiles"].as_array().cloned().unwrap_or_default();
+            if ps.len() > 20 {
+                return Err(ApiError::bad("at most 20 AI profiles"));
+            }
+            let mut ids = std::collections::HashSet::new();
+            for p in &ps {
+                let id = p["id"].as_str().unwrap_or("");
+                if !ids.insert(id.to_string()) {
+                    return Err(ApiError::bad("AI profile ids must be unique"));
+                }
+                if p["name"].as_str().is_none_or(|n| n.trim().is_empty() || n.len() > 80) {
+                    return Err(ApiError::bad("each AI profile needs a name (80 characters at most)"));
+                }
+                if p.get("enabled").is_some_and(|e| !e.is_boolean()) {
+                    return Err(ApiError::bad("AI profile `enabled` must be a boolean"));
+                }
+                if p["enabled"] == json!(true) && (p["base_url"].as_str().is_none_or(|u| !(u.starts_with("http://") || u.starts_with("https://"))) || p["model"].as_str().is_none_or(|m| m.trim().is_empty())) {
+                    return Err(ApiError::bad("an enabled AI profile needs an http(s) base_url and a model"));
+                }
+            }
+            if let Some(m) = n["use"].as_object() {
+                if m.values().any(|id| !ids.contains(id.as_str().unwrap_or(""))) {
+                    return Err(ApiError::bad("`use` refers to an unknown AI profile"));
+                }
+            }
+        }
         "connectivity" => super::one_of("mode", v.get("mode").and_then(|m| m.as_str()).unwrap_or(""), &["connected", "air_gapped"])?,
         "isolation" => {
             let iso: croustypatch_common::protocol::IsolationSettings = serde_json::from_value(v.clone()).map_err(|_| ApiError::bad("isolation needs keep_ssh (bool), ssh_port (1-65535) and ssh_sources (list)"))?;
@@ -348,6 +524,11 @@ fn validate_setting(key: &str, v: &Value) -> ApiResult<()> {
             }
             if let Some(bad) = iso.ssh_sources.iter().find(|s| croustypatch_common::protocol::parse_cidr(s).is_none()) {
                 return Err(ApiError::bad(format!("not an address or network: {bad} (e.g. 10.0.10.0/24)")));
+            }
+        }
+        "security" => {
+            if !v.get("require_2fa").is_some_and(|b| b.is_boolean()) {
+                return Err(ApiError::bad("require_2fa must be a boolean"));
             }
         }
         "agent" => {

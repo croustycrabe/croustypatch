@@ -3,6 +3,88 @@
 All notable changes to CroustyPatch. Versions follow the server, agent and desktop app, which are released together.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.11.0]
+
+### Added
+- **AI profiles**: Settings > AI holds several named endpoints, each *simple* (context validation) or *complex* (Docker
+  upgrade plans), with a per-use selector and a test button per profile. A previous single endpoint becomes one profile.
+- **Two-factor authentication (TOTP)** for local accounts: enrolment with QR code and recovery codes in Account, admin
+  reset in Users, optional "require 2FA" setting. SSO accounts are exempt.
+- **Roles page** with a permission matrix (served by the server so it never drifts from the checks) and a machine-group
+  scope editor.
+- **Roles scoped to machine groups**: a role sees only the machines of the groups it was granted (read or write);
+  hidden machines answer 404. Enforced on hosts, tasks, packages, Docker, app portal, audit, reports, dashboard, MCP.
+- **Wazuh integration** (Wazuh 4.8+ indexer): vulnerability findings per machine, shown on the host page and fed to the
+  risk assessment; manual agent override and unmatched-agent list. Tested against a mock indexer only. See `docs/wazuh.md`.
+- **Built-in severity** (none/low/medium/high/critical) on every pending package, from the security flag, known CVEs
+  and Wazuh findings, using the same thresholds as the planner. Works without any EDR.
+- **Docker advisor**: every container gets deterministic checks (floating `latest`/untagged image, no persistent storage
+  for a stateful image, no restart policy or healthcheck, privileged, `docker.sock`, host network, public database port,
+  root user, inline secrets) with copy-paste compose snippets, and an optional AI review (complex-tier profile; it sees
+  facts only, never env values, host paths or names). One safe fix is applied for you: **pin** a floating tag to the
+  version tag with the same digest. Needs agents 0.11.0 (they report `meta.facts` and `meta.pin`).
+- A plain version bump no longer goes through the migration console: only stateful database majors do (the console stays
+  under "Advanced" for super_admin).
+- Ansible collection `croustypatch.fleet` (`ansible/`): `agent` installs and enrols an agent, verifies it against the
+  server (right server, known agent id, seen running) and removes it; `host_info` reads host records. See `docs/ansible.md`.
+- Enrolment tokens can be tied to one hostname (`hostname` in `POST /enrollment-tokens`): another host cannot spend them.
+- `croustypatch-agent status` (JSON) and `croustypatch-agent uninstall [--purge]`; installer option
+  `CROUSTYPATCH_IF_MISSING=1` (enrol only when the host has no identity yet).
+
+### Removed
+- The **Vulnerabilities** page and menu (the data, API, waivers and planner inputs stay). `/vulnerabilities` redirects.
+
+### Migrations
+- 000019 (enrolment token hostname), 000020 (TOTP columns on users), 000021 (role group scope), 000022 (host findings, hosts.wazuh_agent_id), 000023 (Docker AI reviews). All additive.
+
+## [0.10.3]
+
+### Fixed
+- A system update that failed **without changing anything** (for example because another `pacman` window held the
+  database lock) was treated as a broken update: the rollback failed for the same reason and the agent isolated the host
+  from the network. It now just reports the failure, with the package manager's own message. On Arch a held lock is
+  refused before anything starts.
+- Arch Linux: pending updates were only as recent as the last `pacman -Sy` or `-Syu` typed on the machine, so a host
+  could show no updates for days while there were many. Without `checkupdates` (pacman-contrib) the agent read the
+  system's repository database, which nothing refreshes. The agent now keeps its own copy in
+  `/var/cache/croustypatch/pacman-sync` (the system database is never touched), syncs it with the hourly inventory and
+  on *Scan now*, and no longer needs pacman-contrib. If the mirrors cannot be reached it keeps the last list and
+  logs a warning (a host that has never reached them shows the system database's view).
+
+## [0.10.2]
+
+### Fixed
+- Agents behind a reverse proxy that relays only WebSocket data frames (Zoraxy, as seen after a domain change) saw no
+  frame from the server for 90 s, took the tunnel for dead and reconnected every 90 s, flapping online/offline. The
+  server now sends a `keepalive` text frame every 30 s next to the WebSocket ping. Agents before 0.10.2 ignore it
+  (they log it as an unreadable message and stay connected).
+
+### Documentation
+- Behind Zoraxy, **WebSocket Custom Headers** must be on for the agents' WebSocket (the `Authorization` header is not
+  copied otherwise, which gives every agent a 401).
+
+## [0.10.1]
+
+### Fixed
+- **Docker migration console broke databases it should not have touched.** A patch update of a PostgreSQL image on
+  the same major version (Supabase 17.6 to 17.11) moved the data directory aside and restored a near-empty dump into
+  a fresh cluster, leaving the stack without its roles and databases. The templates now read the major version from
+  the tag: on the same major only the image changes, after a backup.
+- **PostgreSQL 18 and later.** Those images refuse a data mount on `/var/lib/postgresql/data`, so the container restarted
+  in a loop after a 16 to 18 migration (Immich). The compose edit now moves the mount to `/var/lib/postgresql`, and
+  refuses (restoring the file) if it cannot find exactly one data mount.
+- A failed migration no longer leaves the database stopped: when a step fails after the first change, agents 0.10.1
+  roll back by themselves (old data directory and compose file back, old image started) and say so.
+- The wait step stops early, with the container's logs, when the container keeps restarting, instead of waiting two
+  minutes and reporting only "restarting".
+- A container with a migration console run in progress now shows as *updating* on the Docker page.
+
+### Changed
+- Supabase's database image across major versions is only offered the read-only look and an explanation (restoring a
+  dump into a new cluster is not an upgrade path its image supports).
+- The migration console shows advice for the container (same major, PostgreSQL 18 mount, Supabase) and whether the
+  agent will roll back by itself.
+
 ## [0.10.0]
 
 ### Added

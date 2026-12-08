@@ -1,6 +1,7 @@
 'use client';
 import { Copy, Key, Plus } from '@phosphor-icons/react';
 import { useState } from 'react';
+import { TwoFactorCard } from '@/components/TwoFactor';
 import { Button, Card, ConfirmDialog, Dialog, Empty, Field, Notice, PageHeader, Spinner, Table, TextInput } from '@/components/ui';
 import { api } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
@@ -52,6 +53,7 @@ export default function Page() {
             <div><Button variant="primary" type="submit" disabled={act.pending || email === null}>{t('common.save')}</Button></div>
           </form>
         </Card>
+        <TwoFactorCard />
         <Card title={t('account.tokens')} actions={<Button variant="primary" icon={<Plus size={16} weight="bold" />} onClick={() => { act.clearError(); setForm({ name: '', days: 90 }); }}>{t('account.token.new')}</Button>}>
           {created && (
             <div className="stack" style={{ marginBottom: 14 }}>

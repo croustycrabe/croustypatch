@@ -12,6 +12,7 @@ CroustyPatch is a patch-management and automated-remediation platform (Croustyla
 The requirements live in `specs/` (French). This folder documents what is built.
 
 - [install.md](install.md): install the server, enrol agents, TLS and reverse-proxy modes, backups.
+- [ansible.md](ansible.md): enrol and remove agents from Ansible (the `croustypatch.fleet` collection).
 - [policies.md](policies.md): the policy JSON, the rule language, decisions, windows, rollback, waivers.
 - [security.md](security.md): how the system is protected, and what it does not (yet) cover.
 - [testing.md](testing.md): how the tests are organised and how to run them.
