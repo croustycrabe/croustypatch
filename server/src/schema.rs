@@ -127,6 +127,7 @@ diesel::table! {
         created_by -> Text,
         created_at -> Timestamptz,
         modules -> Nullable<Jsonb>,
+        hostname -> Nullable<Text>,
     }
 }
 

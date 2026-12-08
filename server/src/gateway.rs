@@ -84,6 +84,7 @@ pub async fn enroll(req: HttpRequest, state: web::Data<AppState>, body: web::Jso
     }
     let server_pub = state.server_public_pem.clone();
     let hash = token_hash(&b.token);
+    let host_lc = b.facts.hostname.trim().to_ascii_lowercase();
     let st = state.clone();
     let resp = state
         .db(move |c| {
@@ -97,7 +98,9 @@ pub async fn enroll(req: HttpRequest, state: web::Data<AppState>, body: web::Jso
                         .filter(enrollment_tokens::token_hash.eq(&hash))
                         .filter(enrollment_tokens::revoked.eq(false))
                         .filter(enrollment_tokens::expires_at.gt(now))
-                        .filter(enrollment_tokens::used_count.lt(enrollment_tokens::max_uses)),
+                        .filter(enrollment_tokens::used_count.lt(enrollment_tokens::max_uses))
+                        // A token tied to a hostname is spent only by that host (a mismatch looks like any bad token).
+                        .filter(enrollment_tokens::hostname.is_null().or(enrollment_tokens::hostname.eq(&host_lc))),
                 )
                 .set(enrollment_tokens::used_count.eq(enrollment_tokens::used_count + 1))
                 .returning((enrollment_tokens::id, enrollment_tokens::group_id, enrollment_tokens::environment, enrollment_tokens::comm_mode, enrollment_tokens::modules))

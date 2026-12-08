@@ -25,12 +25,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   version tag with the same digest. Needs agents 0.11.0 (they report `meta.facts` and `meta.pin`).
 - A plain version bump no longer goes through the migration console: only stateful database majors do (the console stays
   under "Advanced" for super_admin).
+- Ansible collection `croustypatch.fleet` (`ansible/`): `agent` installs and enrols an agent, verifies it against the
+  server (right server, known agent id, seen running) and removes it; `host_info` reads host records. See `docs/ansible.md`.
+- Enrolment tokens can be tied to one hostname (`hostname` in `POST /enrollment-tokens`): another host cannot spend them.
+- `croustypatch-agent status` (JSON) and `croustypatch-agent uninstall [--purge]`; installer option
+  `CROUSTYPATCH_IF_MISSING=1` (enrol only when the host has no identity yet).
 
 ### Removed
 - The **Vulnerabilities** page and menu (the data, API, waivers and planner inputs stay). `/vulnerabilities` redirects.
 
 ### Migrations
-- 000020 (TOTP columns on users), 000021 (role group scope), 000022 (host findings, hosts.wazuh_agent_id), 000023 (Docker AI reviews). All additive.
+- 000019 (enrolment token hostname), 000020 (TOTP columns on users), 000021 (role group scope), 000022 (host findings, hosts.wazuh_agent_id), 000023 (Docker AI reviews). All additive.
 
 ## [0.10.3]
 

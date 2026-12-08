@@ -9,7 +9,10 @@
 - **Commands are signed by the server** (RSA-3072, PKCS#1 v1.5 / SHA-256) and bound to one agent, a validity
   window of 10 minutes and a nonce. The agent verifies all of it, refuses replays, and never runs a task id
   twice.
-- **Enrolment tokens** are stored hashed, shown once, limited in uses and lifetime, and revocable.
+- **Enrolment tokens** are stored hashed, shown once, limited in uses and lifetime, and revocable. A token can be tied
+  to a hostname, but a host reports its own name when it enrols: that only prevents accidental reuse. Whoever holds a
+  token can claim any name, so keep tokens short lived and single use (the Ansible collection mints one per host and
+  revokes it right after).
 - **Installer and agent downloads** (`/api/v1/agent/install.sh`, `/agent/download/*`) are public on purpose, since a
   new host has no credentials yet, and contain no secret: the token is supplied by the operator on the host. The
   script refuses to install a binary whose SHA-256 differs from the server's, and is only ever generated for a plain
