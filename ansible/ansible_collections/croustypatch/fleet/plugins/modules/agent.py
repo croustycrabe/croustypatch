@@ -70,7 +70,7 @@ options:
   modules:
     description:
       - Optional modules for this host, as in the web UI's Add agent wizard. The keys are module names and the values
-        booleans (for example docker and openscap set to true).
+        booleans (for example docker set to true).
     type: dict
   portal_gui:
     description: Install the desktop app center. Omit to let the installer decide (laptops and workstations).
